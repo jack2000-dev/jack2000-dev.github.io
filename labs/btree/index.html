@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>B-Tree Index Lab — jack2000</title>
+  <meta name="description" content="Interactive order-4 B-Tree / B+Tree index simulator: node splits, point lookups, and sargable range scans vs full table scans.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Serif:ital,wght@0,400;0,500;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    :root[data-theme="dark"] {
+      --bg:      #121722;
+      --surface: #161c28;
+      --active:  #232e42;
+      --text:    #e6edf3;
+      --muted:   #8b949e;
+      --border:  #2a3240;
+      --accent:  #58a6ff;
+      --accent-h:#79c0ff;
+      --hit:     #3fb950;
+      --path:    #f0883e;
+    }
+    :root[data-theme="light"] {
+      --bg:      #F2EDE3;
+      --surface: #e8e0d2;
+      --active:  #d9cfc0;
+      --text:    #24292f;
+      --muted:   #57606a;
+      --border:  #ccc3b3;
+      --accent:  #0969da;
+      --accent-h:#0550ae;
+      --hit:     #1a7f37;
+      --path:    #bc4c00;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: "IBM Plex Serif", system-ui, serif;
+      font-size: 15px;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+      padding: 3rem 1.25rem 4.5rem;
+      transition: background 0.2s, color 0.2s;
+    }
+
+    .wrap { max-width: 780px; margin: 0 auto; }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      margin-bottom: 1.75rem;
+    }
+
+    .back-link {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.7rem;
+      color: var(--muted);
+      text-decoration: none;
+      display: inline-block;
+      margin-bottom: 0.45rem;
+    }
+    .back-link:hover { color: var(--accent); text-decoration: underline; }
+
+    h1 { font-size: 1.5rem; font-weight: 500; letter-spacing: -0.02em; line-height: 1.25; }
+    .sub { margin-top: 0.25rem; font-size: 0.88rem; color: var(--muted); }
+
+    .btn-ghost {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.68rem;
+      background: none;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 0.3rem 0.62rem;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: color 0.15s, border-color 0.15s, background 0.15s;
+      white-space: nowrap;
+    }
+    .btn-ghost:hover { color: var(--text); border-color: var(--text); }
+
+    .btn-primary {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.68rem;
+      background: var(--active);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 0.3rem 0.65rem;
+      border-radius: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-primary:hover { border-color: var(--accent-h); }
+
+    input[type="number"] {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.72rem;
+      width: 62px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.28rem 0.45rem;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.7rem 1.15rem;
+      padding: 0.85rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 1rem;
+      align-items: center;
+    }
+
+    .ctrl-group {
+      display: flex;
+      align-items: center;
+      gap: 0.38rem;
+      flex-wrap: wrap;
+    }
+
+    .ctrl-sep {
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+    }
+
+    .stage-frame {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+      margin-bottom: 0.9rem;
+    }
+
+    .svg-scroll {
+      overflow-x: auto;
+      padding: 0.5rem;
+    }
+
+    #btree-svg {
+      display: block;
+      width: 100%;
+      min-height: 245px;
+    }
+
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      padding: 0.55rem 0.85rem;
+      border-top: 1px solid var(--border);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.68rem;
+      color: var(--text);
+    }
+
+    .legend {
+      display: flex;
+      gap: 0.85rem;
+      color: var(--muted);
+      font-size: 0.64rem;
+    }
+    .swatch {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      margin-right: 0.3rem;
+      vertical-align: middle;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 0.65rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.6rem 0.75rem;
+    }
+    .stat-label {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.62rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .stat-val {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.96rem;
+      font-weight: 500;
+      margin-top: 0.15rem;
+    }
+
+    hr { border: none; border-top: 1px solid var(--border); margin: 1.75rem 0; }
+
+    .notes-title {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--muted);
+      margin-bottom: 0.75rem;
+    }
+
+    .notes {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .notes strong { color: var(--text); font-weight: 500; }
+
+    footer {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+    footer a { color: var(--muted); text-decoration: none; }
+    footer a:hover { color: var(--accent); }
+
+    @media (max-width: 620px) {
+      body { padding: 2rem 1rem 3.5rem; }
+      .stats { grid-template-columns: repeat(2, 1fr); }
+      .ctrl-sep { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <a class="back-link" href="../../">← jack2000-dev</a>
+        <h1>B-Tree Index Lab</h1>
+        <p class="sub">Order-4 B+Tree visualizer — watch node splits, root-to-leaf lookups, and horizontal leaf range scans versus full table scans.</p>
+      </div>
+      <button class="btn-ghost" id="theme-toggle" type="button" aria-label="Appearance" style="margin-top:0.25rem;">system</button>
+    </header>
+
+    <div class="controls" role="region" aria-label="B-Tree controls">
+      <div class="ctrl-group">
+        <input type="number" id="key-input" min="1" max="999" value="42" aria-label="Key value">
+        <button class="btn-primary" id="btn-insert" type="button">Insert</button>
+        <button class="btn-ghost" id="btn-search" type="button">Search</button>
+        <button class="btn-ghost" id="btn-rand" type="button">+ Random</button>
+      </div>
+
+      <span class="ctrl-sep" aria-hidden="true"></span>
+
+      <div class="ctrl-group">
+        <input type="number" id="range-lo" min="1" max="999" value="25" aria-label="Range start">
+        <span style="font-family:'JetBrains Mono',monospace;font-size:0.7rem;color:var(--muted);">..</span>
+        <input type="number" id="range-hi" min="1" max="999" value="65" aria-label="Range end">
+        <button class="btn-ghost" id="btn-range" type="button">Range Scan</button>
+      </div>
+
+      <div class="ctrl-group">
+        <button class="btn-ghost" id="btn-demo-split" type="button">Demo: Split</button>
+        <button class="btn-ghost" id="btn-demo-range" type="button">Demo: Range</button>
+        <button class="btn-ghost" id="btn-reset" type="button">Reset</button>
+      </div>
+    </div>
+
+    <div class="stage-frame">
+      <div class="svg-scroll">
+        <svg id="btree-svg" viewBox="0 0 740 260" role="img" aria-label="B+Tree index diagram"></svg>
+      </div>
+      <div class="status-bar">
+        <span id="status-msg">Initialized with 11 keys. Try Search, Range Scan, or Insert to trigger a split.</span>
+        <div class="legend">
+          <span><span class="swatch" style="background:var(--path);"></span>traversed</span>
+          <span><span class="swatch" style="background:var(--hit);"></span>matched key</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-label">Keys</div>
+        <div class="stat-val" id="s-keys">0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Height</div>
+        <div class="stat-val" id="s-height">0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Nodes (Pages)</div>
+        <div class="stat-val" id="s-nodes">0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Last Query</div>
+        <div class="stat-val" id="s-query">—</div>
+      </div>
+    </div>
+
+    <p class="notes-title">Why Databases Love B+Trees</p>
+    <ul class="notes">
+      <li><strong>Logarithmic lookup depth:</strong> every node (page) splits when it exceeds 3 keys, keeping the tree balanced so searching takes only <code>height</code> page reads — regardless of where keys live.</li>
+      <li><strong>Fast range scans:</strong> leaf nodes form a linked list (dashed arrows). A sargable predicate like <code>created_at &gt;= 25 AND created_at &lt;= 65</code> seeks once to <code>25</code> and walks sideways instead of scanning the entire table.</li>
+      <li><strong>Why functions break indexes:</strong> wrapping a column (e.g. <code>YEAR(created_at)</code>) stops the planner from knowing which branch holds the answer, forcing a full scan of every leaf page.</li>
+    </ul>
+
+    <hr>
+
+    <footer>
+      <a href="../../">jack2000-dev</a>
+      <a href="https://jack2000-dev.github.io/TDB/sql/optimization/">archived SQL notes</a>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      // Shared theme manager
+      var html = document.documentElement;
+      var mq = window.matchMedia('(prefers-color-scheme: light)');
+      var themeBtn = document.getElementById('theme-toggle');
+      var modes = ['system', 'light', 'dark'];
+      var currentMode = 'system';
+
+      function resolveTheme(mode) {
+        if (mode === 'light' || mode === 'dark') return mode;
+        return mq.matches ? 'light' : 'dark';
+      }
+      function applyMode(mode, persist) {
+        currentMode = modes.indexOf(mode) !== -1 ? mode : 'system';
+        html.setAttribute('data-theme', resolveTheme(currentMode));
+        var next = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+        var label = 'Appearance: ' + currentMode + ' (click to switch to ' + next + ')';
+        themeBtn.textContent = currentMode;
+        themeBtn.setAttribute('aria-label', label);
+        themeBtn.setAttribute('title', label);
+        if (persist) { try { localStorage.setItem('theme-mode', currentMode); } catch (_) {} }
+        render();
+      }
+
+      // Order-4 B+Tree (max 3 keys per node)
+      var MAX_KEYS = 3;
+      var nextId = 1;
+      function makeNode(leaf) {
+        return { id: nextId++, leaf: leaf, keys: [], children: [], next: null };
+      }
+
+      var root = makeNode(true);
+      var highlightNodes = {};
+      var highlightKeys = {};
+      var lastQueryLabel = '—';
+
+      function findLeaf(key, trace) {
+        var cur = root;
+        while (!cur.leaf) {
+          if (trace) trace.push(cur.id);
+          var idx = 0;
+          while (idx < cur.keys.length && key >= cur.keys[idx]) idx++;
+          cur = cur.children[idx];
+        }
+        if (trace) trace.push(cur.id);
+        return cur;
+      }
+
+      function insertKey(key) {
+        var k = Math.round(key);
+        if (!Number.isFinite(k)) return { ok: false, msg: 'Enter a valid integer.' };
+        var existing = findLeaf(k, null);
+        if (existing.keys.indexOf(k) !== -1) {
+          highlightNodes = {}; highlightNodes[existing.id] = 'path';
+          highlightKeys = {}; highlightKeys[existing.id + ':' + k] = true;
+          return { ok: false, msg: 'Key ' + k + ' already exists in leaf.' };
+        }
+
+        var splitCount = 0;
+        function insertRec(node) {
+          if (node.leaf) {
+            node.keys.push(k);
+            node.keys.sort(function (a, b) { return a - b; });
+            if (node.keys.length <= MAX_KEYS) return null;
+            // Split leaf: promote copy of first key of right leaf
+            splitCount++;
+            var mid = Math.ceil(node.keys.length / 2);
+            var right = makeNode(true);
+            right.keys = node.keys.splice(mid);
+            right.next = node.next;
+            node.next = right;
+            return { sep: right.keys[0], right: right };
+          }
+          var i = 0;
+          while (i < node.keys.length && k >= node.keys[i]) i++;
+          var promo = insertRec(node.children[i]);
+          if (!promo) return null;
+
+          node.keys.splice(i, 0, promo.sep);
+          node.children.splice(i + 1, 0, promo.right);
+          if (node.keys.length <= MAX_KEYS) return null;
+
+          // Split internal node: push middle key up
+          splitCount++;
+          var pIdx = Math.floor(node.keys.length / 2);
+          var sep = node.keys[pIdx];
+          var rightInt = makeNode(false);
+          rightInt.keys = node.keys.splice(pIdx + 1);
+          node.keys.splice(pIdx, 1);
+          rightInt.children = node.children.splice(pIdx + 1);
+          return { sep: sep, right: rightInt };
+        }
+
+        var res = insertRec(root);
+        if (res) {
+          var newRoot = makeNode(false);
+          newRoot.keys = [res.sep];
+          newRoot.children = [root, res.right];
+          root = newRoot;
+        }
+        var trace = [];
+        var leaf = findLeaf(k, trace);
+        highlightNodes = {};
+        trace.forEach(function (id) { highlightNodes[id] = 'path'; });
+        highlightKeys = {};
+        highlightKeys[leaf.id + ':' + k] = true;
+        return {
+          ok: true,
+          msg: splitCount > 0
+            ? 'Inserted ' + k + ' — triggered ' + splitCount + ' node split' + (splitCount > 1 ? 's' : '') + ' to stay balanced.'
+            : 'Inserted ' + k + ' into leaf without splitting.'
+        };
+      }
+
+      function countStats() {
+        var nodes = 0, keys = 0, leaves = 0, height = 0;
+        function walk(n, d) {
+          nodes++;
+          if (d > height) height = d;
+          if (n.leaf) { leaves++; keys += n.keys.length; return; }
+          n.children.forEach(function (c) { walk(c, d + 1); });
+        }
+        walk(root, 1);
+        return { nodes: nodes, keys: keys, leaves: leaves, height: height };
+      }
+
+      function runSearch(key) {
+        var k = Math.round(key);
+        var trace = [];
+        var leaf = findLeaf(k, trace);
+        var found = leaf.keys.indexOf(k) !== -1;
+        var st = countStats();
+        highlightNodes = {};
+        trace.forEach(function (id) { highlightNodes[id] = 'path'; });
+        highlightKeys = {};
+        if (found) highlightKeys[leaf.id + ':' + k] = true;
+        lastQueryLabel = trace.length + ' vs ' + st.leaves + ' pg';
+        return found
+          ? 'Found ' + k + ' in ' + trace.length + ' index page read(s) (vs ' + st.leaves + ' leaf pages for a full scan).'
+          : 'Key ' + k + ' not found after ' + trace.length + ' index page read(s) (vs ' + st.leaves + ' full-scan pages).';
+      }
+
+      function runRange(lo, hi) {
+        var a = Math.min(Math.round(lo), Math.round(hi));
+        var b = Math.max(Math.round(lo), Math.round(hi));
+        var trace = [];
+        var cur = findLeaf(a, trace);
+        var matched = [];
+        highlightNodes = {};
+        highlightKeys = {};
+        trace.forEach(function (id) { highlightNodes[id] = 'path'; });
+        var pages = trace.length;
+
+        while (cur) {
+          if (!highlightNodes[cur.id]) {
+            highlightNodes[cur.id] = 'path';
+            pages++;
+          }
+          var stop = false;
+          for (var i = 0; i < cur.keys.length; i++) {
+            var kv = cur.keys[i];
+            if (kv >= a && kv <= b) {
+              matched.push(kv);
+              highlightKeys[cur.id + ':' + kv] = true;
+            } else if (kv > b) {
+              stop = true;
+              break;
+            }
+          }
+          if (stop) break;
+          cur = cur.next;
+        }
+        var st = countStats();
+        lastQueryLabel = pages + ' vs ' + st.leaves + ' pg';
+        return 'Range [' + a + '..' + b + '] returned ' + matched.length + ' key(s) in ' + pages + ' page read(s) (walked leaf sibling links).';
+      }
+
+      function resetTree(keys) {
+        nextId = 1;
+        root = makeNode(true);
+        highlightNodes = {};
+        highlightKeys = {};
+        lastQueryLabel = '—';
+        keys.forEach(function (k) { insertKey(k); });
+        highlightNodes = {};
+        highlightKeys = {};
+      }
+
+      // Clean SVG layout
+      function render() {
+        var svg = document.getElementById('btree-svg');
+        var light = html.getAttribute('data-theme') === 'light';
+        var col = light ? {
+          text: '#24292f', muted: '#57606a', border: '#b8ae9c',
+          nodeBg: '#f4efe5', leafBg: '#ebe4d8', edge: '#8b8170',
+          path: '#bc4c00', pathBg: 'rgba(188,76,0,0.12)',
+          hit: '#1a7f37', hitBg: 'rgba(26,127,55,0.22)',
+          sibling: '#0969da'
+        } : {
+          text: '#e6edf3', muted: '#8b949e', border: '#384457',
+          nodeBg: '#1b2333', leafBg: '#131a26', edge: '#48556a',
+          path: '#f0883e', pathBg: 'rgba(240,136,62,0.16)',
+          hit: '#3fb950', hitBg: 'rgba(63,185,80,0.24)',
+          sibling: '#58a6ff'
+        };
+
+        var st = countStats();
+        document.getElementById('s-keys').textContent = String(st.keys);
+        document.getElementById('s-height').textContent = String(st.height);
+        document.getElementById('s-nodes').textContent = String(st.nodes);
+        document.getElementById('s-query').textContent = lastQueryLabel;
+
+        var cellW = 34, cellH = 26, nodePad = 0, gapX = 18, levelH = 74;
+        var pos = {};
+        var leaves = [];
+
+        function nodeW(n) { return Math.max(1, n.keys.length) * cellW + nodePad * 2; }
+
+        var cursorX = 24;
+        function assignX(n, depth) {
+          var y = 26 + depth * levelH;
+          if (n.leaf) {
+            var w = nodeW(n);
+            pos[n.id] = { x: cursorX, y: y, w: w, h: cellH, node: n };
+            leaves.push(n);
+            cursorX += w + gapX;
+            return;
+          }
+          n.children.forEach(function (c) { assignX(c, depth + 1); });
+          var first = pos[n.children[0].id];
+          var last = pos[n.children[n.children.length - 1].id];
+          var midX = (first.x + (last.x + last.w)) / 2;
+          var iw = nodeW(n);
+          pos[n.id] = { x: midX - iw / 2, y: y, w: iw, h: cellH, node: n };
+        }
+        assignX(root, 0);
+
+        var totalW = Math.max(680, cursorX + 10);
+        var totalH = Math.max(210, st.height * levelH + 34);
+        svg.setAttribute('viewBox', '0 0 ' + totalW + ' ' + totalH);
+        svg.style.minWidth = Math.min(totalW, 680) + 'px';
+
+        var parts = [];
+        parts.push('<defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7 z" fill="' + col.sibling + '"/></marker></defs>');
+
+        // Center horizontally if narrower than totalW
+        var shiftX = totalW > cursorX ? (totalW - cursorX + gapX) / 2 - 12 : 0;
+
+        // Parent -> child edges
+        function drawEdges(n) {
+          if (n.leaf) return;
+          var pn = pos[n.id];
+          n.children.forEach(function (c, idx) {
+            var cn = pos[c.id];
+            var x1 = pn.x + shiftX + idx * cellW;
+            var y1 = pn.y + pn.h;
+            var x2 = cn.x + shiftX + cn.w / 2;
+            var y2 = cn.y;
+            var hot = highlightNodes[n.id] && highlightNodes[c.id];
+            parts.push('<line x1="' + x1.toFixed(1) + '" y1="' + y1 + '" x2="' + x2.toFixed(1) + '" y2="' + y2 + '" stroke="' + (hot ? col.path : col.edge) + '" stroke-width="' + (hot ? 2 : 1.2) + '"/>');
+            drawEdges(c);
+          });
+        }
+        drawEdges(root);
+
+        // Leaf sibling linked-list arrows
+        for (var li = 0; li < leaves.length - 1; li++) {
+          var a = pos[leaves[li].id];
+          var b = pos[leaves[li + 1].id];
+          var yMid = a.y + a.h / 2;
+          var hotSib = highlightNodes[leaves[li].id] && highlightNodes[leaves[li + 1].id];
+          parts.push('<line x1="' + (a.x + shiftX + a.w + 1).toFixed(1) + '" y1="' + yMid + '" x2="' + (b.x + shiftX - 2).toFixed(1) + '" y2="' + yMid + '" stroke="' + (hotSib ? col.path : col.sibling) + '" stroke-width="' + (hotSib ? 1.8 : 1.1) + '" stroke-dasharray="3,2" marker-end="url(#arr)"/>');
+        }
+
+        // Nodes
+        Object.keys(pos).forEach(function (id) {
+          var item = pos[id];
+          var n = item.node;
+          var x = item.x + shiftX;
+          var isPath = Boolean(highlightNodes[n.id]);
+          var stroke = isPath ? col.path : col.border;
+          var bg = isPath ? col.pathBg : (n.leaf ? col.leafBg : col.nodeBg);
+
+          parts.push('<rect x="' + x.toFixed(1) + '" y="' + item.y + '" width="' + item.w + '" height="' + item.h + '" rx="4" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isPath ? 1.8 : 1.1) + '"/>');
+
+          for (var ki = 0; ki < n.keys.length; ki++) {
+            var kv = n.keys[ki];
+            var kx = x + ki * cellW;
+            var isHit = Boolean(highlightKeys[n.id + ':' + kv]);
+            if (isHit) {
+              parts.push('<rect x="' + (kx + 1).toFixed(1) + '" y="' + (item.y + 1) + '" width="' + (cellW - 2) + '" height="' + (item.h - 2) + '" rx="2" fill="' + col.hitBg + '" stroke="' + col.hit + '" stroke-width="1.2"/>');
+            }
+            if (ki > 0) {
+              parts.push('<line x1="' + kx.toFixed(1) + '" y1="' + item.y + '" x2="' + kx.toFixed(1) + '" y2="' + (item.y + item.h) + '" stroke="' + stroke + '" stroke-width="0.9"/>');
+            }
+            parts.push('<text x="' + (kx + cellW / 2).toFixed(1) + '" y="' + (item.y + 17) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="' + (isHit ? col.hit : col.text) + '">' + kv + '</text>');
+          }
+        });
+
+        svg.innerHTML = parts.join('');
+      }
+
+      var statusEl = document.getElementById('status-msg');
+      var DEFAULT_KEYS = [10, 20, 30, 40, 50, 60, 70, 80, 15, 25, 35];
+      resetTree(DEFAULT_KEYS);
+
+      document.getElementById('btn-insert').addEventListener('click', function () {
+        var val = Number(document.getElementById('key-input').value);
+        statusEl.textContent = insertKey(val).msg;
+        render();
+      });
+
+      document.getElementById('btn-search').addEventListener('click', function () {
+        var val = Number(document.getElementById('key-input').value);
+        statusEl.textContent = runSearch(val);
+        render();
+      });
+
+      document.getElementById('btn-rand').addEventListener('click', function () {
+        var val = Math.floor(Math.random() * 98) + 1;
+        document.getElementById('key-input').value = String(val);
+        statusEl.textContent = insertKey(val).msg;
+        render();
+      });
+
+      document.getElementById('btn-range').addEventListener('click', function () {
+        var lo = Number(document.getElementById('range-lo').value);
+        var hi = Number(document.getElementById('range-hi').value);
+        statusEl.textContent = runRange(lo, hi);
+        render();
+      });
+
+      document.getElementById('btn-demo-split').addEventListener('click', function () {
+        resetTree([10, 20, 30, 40, 50, 60, 70, 80, 85]);
+        var res = insertKey(90);
+        document.getElementById('key-input').value = '90';
+        statusEl.textContent = 'Demo split: ' + res.msg;
+        render();
+      });
+
+      document.getElementById('btn-demo-range').addEventListener('click', function () {
+        resetTree([10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90]);
+        document.getElementById('range-lo').value = '25';
+        document.getElementById('range-hi').value = '65';
+        statusEl.textContent = runRange(25, 65);
+        render();
+      });
+
+      document.getElementById('btn-reset').addEventListener('click', function () {
+        resetTree(DEFAULT_KEYS);
+        statusEl.textContent = 'Reset to 11 keys.';
+        render();
+      });
+
+      themeBtn.addEventListener('click', function () {
+        var next = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+        applyMode(next, true);
+      });
+      var onSys = function () { if (currentMode === 'system') applyMode('system', false); };
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onSys);
+      else if (typeof mq.addListener === 'function') mq.addListener(onSys);
+
+      var saved = null;
+      try { saved = localStorage.getItem('theme-mode'); } catch (_) {}
+      applyMode(saved || 'system', false);
+    }());
+  </script>
+</body>
+</html>

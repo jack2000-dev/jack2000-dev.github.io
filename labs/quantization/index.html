@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Quantization Lab — jack2000</title>
+  <meta name="description" content="Interactive visual lab for LLM weight quantization (FP32 to INT2), outlier distortion, and VRAM sizing.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Serif:ital,wght@0,400;0,500;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    :root[data-theme="dark"] {
+      --bg:      #121722;
+      --surface: #161c28;
+      --active:  #232e42;
+      --text:    #e6edf3;
+      --muted:   #8b949e;
+      --border:  #2a3240;
+      --accent:  #58a6ff;
+      --accent-h:#79c0ff;
+      --warn:    #f0883e;
+      --ok:      #3fb950;
+      --err:     #f85149;
+    }
+    :root[data-theme="light"] {
+      --bg:      #F2EDE3;
+      --surface: #e8e0d2;
+      --active:  #d9cfc0;
+      --text:    #24292f;
+      --muted:   #57606a;
+      --border:  #ccc3b3;
+      --accent:  #0969da;
+      --accent-h:#0550ae;
+      --warn:    #bc4c00;
+      --ok:      #1a7f37;
+      --err:     #cf222e;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: "IBM Plex Serif", system-ui, serif;
+      font-size: 15px;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+      padding: 3rem 1.25rem 4.5rem;
+      transition: background 0.2s, color 0.2s;
+    }
+
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      margin-bottom: 1.75rem;
+    }
+
+    .back-link {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.7rem;
+      color: var(--muted);
+      text-decoration: none;
+      display: inline-block;
+      margin-bottom: 0.45rem;
+    }
+    .back-link:hover { color: var(--accent); text-decoration: underline; }
+
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+
+    .sub {
+      margin-top: 0.25rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .btn-ghost {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.68rem;
+      background: none;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 0.28rem 0.62rem;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: color 0.15s, border-color 0.15s, background 0.15s;
+      white-space: nowrap;
+    }
+    .btn-ghost:hover {
+      color: var(--text);
+      border-color: var(--text);
+    }
+    .btn-ghost[aria-pressed="true"] {
+      background: var(--active);
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.9rem 1.25rem;
+      padding: 0.9rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 1rem;
+      align-items: center;
+    }
+
+    .ctrl-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .ctrl-label {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.64rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    .stage-frame {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--surface);
+      margin-bottom: 1rem;
+    }
+
+    #quant-canvas {
+      display: block;
+      width: 100%;
+      height: 290px;
+      cursor: ew-resize;
+      touch-action: none;
+    }
+
+    .stage-caption {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      padding: 0.5rem 0.85rem;
+      border-top: 1px solid var(--border);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.66rem;
+      color: var(--muted);
+    }
+
+    .legend {
+      display: flex;
+      gap: 0.85rem;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 0.3rem;
+      vertical-align: middle;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 0.65rem;
+      margin-bottom: 1rem;
+    }
+
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.6rem 0.7rem;
+    }
+
+    .metric-label {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.62rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .metric-val {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.96rem;
+      font-weight: 500;
+      margin-top: 0.15rem;
+      color: var(--text);
+    }
+
+    .vram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem 1rem;
+      margin-bottom: 1.75rem;
+    }
+
+    .vram-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.6rem;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.7rem;
+    }
+
+    .vram-track {
+      position: relative;
+      height: 18px;
+      border-radius: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      margin-bottom: 0.35rem;
+    }
+
+    .vram-fill {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.25s ease, background 0.25s ease;
+    }
+
+    .vram-ticks {
+      position: relative;
+      height: 16px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.6rem;
+      color: var(--muted);
+    }
+
+    .vram-tick {
+      position: absolute;
+      transform: translateX(-50%);
+      white-space: nowrap;
+    }
+
+    hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 1.75rem 0;
+    }
+
+    .notes-title {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--muted);
+      margin-bottom: 0.75rem;
+    }
+
+    .notes {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    .notes strong {
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    footer {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+    footer a { color: var(--muted); text-decoration: none; }
+    footer a:hover { color: var(--accent); }
+
+    @media (max-width: 620px) {
+      body { padding: 2rem 1rem 3.5rem; }
+      .metrics { grid-template-columns: repeat(2, 1fr); }
+      #quant-canvas { height: 245px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <a class="back-link" href="../../">← jack2000-dev</a>
+        <h1>Quantization Lab</h1>
+        <p class="sub">See how symmetric absmax quantization maps LLM weights onto fewer bits — and why a single outlier wrecks precision.</p>
+      </div>
+      <button class="btn-ghost" id="theme-toggle" type="button" aria-label="Appearance" style="margin-top:0.25rem;">system</button>
+    </header>
+
+    <div class="controls" role="region" aria-label="Quantization controls">
+      <div class="ctrl-group">
+        <span class="ctrl-label">Precision</span>
+        <div class="btn-row" id="prec-buttons">
+          <button class="btn-ghost" type="button" data-prec="FP32" aria-pressed="false">FP32</button>
+          <button class="btn-ghost" type="button" data-prec="FP16" aria-pressed="false">FP16</button>
+          <button class="btn-ghost" type="button" data-prec="INT8" aria-pressed="false">INT8</button>
+          <button class="btn-ghost" type="button" data-prec="INT4" aria-pressed="true">INT4</button>
+          <button class="btn-ghost" type="button" data-prec="INT2" aria-pressed="false">INT2</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="ctrl-label">Model size</span>
+        <div class="btn-row" id="size-buttons">
+          <button class="btn-ghost" type="button" data-size="7" aria-pressed="true">7B</button>
+          <button class="btn-ghost" type="button" data-size="14" aria-pressed="false">14B</button>
+          <button class="btn-ghost" type="button" data-size="32" aria-pressed="false">32B</button>
+          <button class="btn-ghost" type="button" data-size="70" aria-pressed="false">70B</button>
+        </div>
+      </div>
+
+      <div class="ctrl-group">
+        <span class="ctrl-label">Outlier</span>
+        <div class="btn-row">
+          <button class="btn-ghost" type="button" id="outlier-toggle" aria-pressed="false">inject spike</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage-frame">
+      <canvas id="quant-canvas" aria-label="Interactive weight quantization plot"></canvas>
+      <div class="stage-caption">
+        <div class="legend">
+          <span><span class="dot" style="background:var(--accent);"></span>true weight</span>
+          <span><span class="dot" style="background:var(--warn);"></span>quantized bucket</span>
+          <span><span class="dot" style="background:var(--err);"></span>error / outlier</span>
+        </div>
+        <span>click or drag on canvas to place an outlier</span>
+      </div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric">
+        <div class="metric-label">Bits / param</div>
+        <div class="metric-val" id="m-bits">4</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Weights VRAM</div>
+        <div class="metric-val" id="m-vram">3.5 GB</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">vs FP16</div>
+        <div class="metric-val" id="m-comp">4.0×</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Mean Abs Err</div>
+        <div class="metric-val" id="m-mae">0.000</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">SQNR</div>
+        <div class="metric-val" id="m-sqnr">—</div>
+      </div>
+    </div>
+
+    <div class="vram-card">
+      <div class="vram-head">
+        <span id="vram-label">7B weights at INT4 ≈ 3.5 GB (excludes KV cache &amp; overhead)</span>
+        <span id="vram-fit" style="color:var(--ok);">fits 8 GB GPU</span>
+      </div>
+      <div class="vram-track">
+        <div class="vram-fill" id="vram-fill" style="width: 5%;"></div>
+      </div>
+      <div class="vram-ticks" id="vram-ticks"></div>
+    </div>
+
+    <p class="notes-title">Key Mental Model</p>
+    <ul class="notes">
+      <li><strong>Symmetric absmax scaling:</strong> maps <code>[-max|w|, +max|w|]</code> evenly onto integer buckets. More bits exponentially shrink rounding error whiskers.</li>
+      <li><strong>Why outliers hurt:</strong> a single huge spike forces the scale factor up, squeezing 59 normal weights into the same tiny handful of center buckets. Real schemes (GPTQ/AWQ/GGUF Q4_K) isolate outliers or quantize in small blocks.</li>
+      <li><strong>Why INT4 is the sweet spot:</strong> cuts VRAM by 4× versus FP16 with small error on normal distributions — turning a 14 GB 7B model into ~3.5 GB so it runs on everyday laptops.</li>
+    </ul>
+
+    <hr>
+
+    <footer>
+      <a href="../../">jack2000-dev</a>
+      <a href="https://jack2000-dev.github.io/AI2000-docs/resources/learning-sources/">archived notes</a>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      // Shared theme manager (single cycling button: system -> light -> dark -> system)
+      var html = document.documentElement;
+      var mq = window.matchMedia('(prefers-color-scheme: light)');
+      var themeBtn = document.getElementById('theme-toggle');
+      var modes = ['system', 'light', 'dark'];
+      var currentMode = 'system';
+
+      function resolveTheme(mode) {
+        if (mode === 'light' || mode === 'dark') return mode;
+        return mq.matches ? 'light' : 'dark';
+      }
+      function applyMode(mode, persist) {
+        currentMode = modes.indexOf(mode) !== -1 ? mode : 'system';
+        html.setAttribute('data-theme', resolveTheme(currentMode));
+        var next = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+        var label = 'Appearance: ' + currentMode + ' (click to switch to ' + next + ')';
+        themeBtn.textContent = currentMode;
+        themeBtn.setAttribute('aria-label', label);
+        themeBtn.setAttribute('title', label);
+        if (persist) { try { localStorage.setItem('theme-mode', currentMode); } catch (_) {} }
+        draw();
+      }
+
+      // Deterministic Gaussian sample weights (60 values, mean ~0, std ~0.48)
+      function makeBaseWeights(count) {
+        var s = 42197;
+        function rand() {
+          s = (s * 1664525 + 1013904223) >>> 0;
+          return s / 4294967296;
+        }
+        var out = [];
+        for (var i = 0; i < count; i++) {
+          var u1 = Math.max(1e-6, rand());
+          var u2 = rand();
+          var z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+          out.push(Math.max(-1.25, Math.min(1.25, z * 0.45)));
+        }
+        return out;
+      }
+
+      var baseWeights = makeBaseWeights(60);
+      var PREC = {
+        FP32: { bits: 32, levels: null },
+        FP16: { bits: 16, levels: null },
+        INT8: { bits: 8,  levels: 127 },
+        INT4: { bits: 4,  levels: 7 },
+        INT2: { bits: 2,  levels: 1 }
+      };
+
+      var state = {
+        prec: 'INT4',
+        modelB: 7,
+        outlierOn: false,
+        outlierVal: 3.4
+      };
+
+      var canvas = document.getElementById('quant-canvas');
+      var ctx = canvas.getContext('2d');
+      var cw = 720, ch = 290;
+      var dragging = false;
+
+      function currentWeights() {
+        var arr = baseWeights.slice();
+        if (state.outlierOn) {
+          arr[29] = state.outlierVal;
+        }
+        return arr;
+      }
+
+      function quantize(weights, precKey) {
+        var info = PREC[precKey];
+        if (precKey === 'FP32') {
+          return { q: weights.slice(), maxAbs: Math.max.apply(null, weights.map(Math.abs)), step: 0, qMax: 0 };
+        }
+        if (precKey === 'FP16') {
+          var q16 = weights.map(function (w) { return Math.round(w * 1024) / 1024; });
+          return { q: q16, maxAbs: Math.max.apply(null, weights.map(Math.abs)), step: 0, qMax: 0 };
+        }
+        var maxAbs = Math.max(0.01, Math.max.apply(null, weights.map(Math.abs)));
+        var qMax = info.levels;
+        var scale = maxAbs / qMax;
+        var q = weights.map(function (w) {
+          var code = Math.max(-qMax, Math.min(qMax, Math.round(w / scale)));
+          return code * scale;
+        });
+        return { q: q, maxAbs: maxAbs, step: scale, qMax: qMax };
+      }
+
+      function palette() {
+        var light = html.getAttribute('data-theme') === 'light';
+        return light ? {
+          bg: '#ebe4d8',
+          grid: 'rgba(36, 41, 47, 0.10)',
+          axis: '#57606a',
+          bucket: 'rgba(188, 76, 0, 0.16)',
+          bucketEdge: 'rgba(188, 76, 0, 0.45)',
+          trueCol: '#0969da',
+          quantCol: '#bc4c00',
+          errCol: '#cf222e',
+          text: '#24292f',
+          muted: '#57606a'
+        } : {
+          bg: '#101520',
+          grid: 'rgba(139, 148, 158, 0.12)',
+          axis: '#8b949e',
+          bucket: 'rgba(240, 136, 62, 0.13)',
+          bucketEdge: 'rgba(240, 136, 62, 0.45)',
+          trueCol: '#58a6ff',
+          quantCol: '#f0883e',
+          errCol: '#f85149',
+          text: '#e6edf3',
+          muted: '#8b949e'
+        };
+      }
+
+      function draw() {
+        var rect = canvas.getBoundingClientRect();
+        var nextW = Math.max(280, Math.round(rect.width || 720));
+        var nextH = Math.max(210, Math.round(rect.height || 290));
+        var dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(nextW * dpr);
+        canvas.height = Math.round(nextH * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        cw = nextW; ch = nextH;
+
+        var p = palette();
+        var w = currentWeights();
+        var res = quantize(w, state.prec);
+
+        var padL = 44, padR = 20, padT = 26, padB = 38;
+        var plotW = cw - padL - padR;
+        var plotH = ch - padT - padB;
+        var xMax = Math.max(1.5, Math.min(4.2, Math.ceil(res.maxAbs * 2) / 2));
+
+        function toX(v) { return padL + ((v + xMax) / (2 * xMax)) * plotW; }
+
+        ctx.fillStyle = p.bg;
+        ctx.fillRect(0, 0, cw, ch);
+
+        // Discrete quantization level lines
+        if (res.qMax > 0 && res.qMax <= 16) {
+          for (var c = -res.qMax; c <= res.qMax; c++) {
+            var lx = toX(c * res.step);
+            ctx.strokeStyle = p.bucketEdge;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(lx, padT);
+            ctx.lineTo(lx, padT + plotH);
+            ctx.stroke();
+          }
+        } else if (res.qMax > 16) {
+          // Subtle band for INT8 dense buckets
+          var x0 = toX(-res.maxAbs), x1 = toX(res.maxAbs);
+          ctx.fillStyle = p.bucket;
+          ctx.fillRect(x0, padT, x1 - x0, plotH);
+        }
+
+        // Zero centerline
+        var zx = toX(0);
+        ctx.strokeStyle = p.grid;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(zx, padT);
+        ctx.lineTo(zx, padT + plotH);
+        ctx.stroke();
+
+        // X axis
+        ctx.strokeStyle = p.axis;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padL, padT + plotH);
+        ctx.lineTo(padL + plotW, padT + plotH);
+        ctx.stroke();
+
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.fillStyle = p.muted;
+        ctx.textAlign = 'center';
+        var ticks = [-xMax, -xMax / 2, 0, xMax / 2, xMax];
+        ticks.forEach(function (t) {
+          var tx = toX(t);
+          ctx.fillText(t.toFixed(1), tx, ch - 14);
+        });
+
+        // Draw weights row-by-row with error whiskers
+        for (var i = 0; i < w.length; i++) {
+          var isOutlier = state.outlierOn && i === 29;
+          var wy = padT + 10 + (i / (w.length - 1)) * (plotH - 20);
+          var xTrue = toX(w[i]);
+          var xQuant = toX(res.q[i]);
+
+          // Error whisker
+          if (Math.abs(xTrue - xQuant) > 0.5) {
+            ctx.strokeStyle = isOutlier ? p.errCol : p.errCol;
+            ctx.globalAlpha = isOutlier ? 0.95 : 0.55;
+            ctx.lineWidth = isOutlier ? 2 : 1.2;
+            ctx.beginPath();
+            ctx.moveTo(xTrue, wy);
+            ctx.lineTo(xQuant, wy);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+
+          // Quantized bucket dot
+          ctx.fillStyle = p.quantCol;
+          ctx.beginPath();
+          ctx.arc(xQuant, wy, isOutlier ? 3.8 : 2.3, 0, Math.PI * 2);
+          ctx.fill();
+
+          // True weight dot
+          ctx.fillStyle = isOutlier ? p.errCol : p.trueCol;
+          ctx.beginPath();
+          ctx.arc(xTrue, wy, isOutlier ? 4.6 : 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Top annotation
+        ctx.textAlign = 'left';
+        ctx.fillStyle = p.text;
+        var levelText = res.qMax > 0 ? (res.qMax * 2 + 1) + ' symmetric levels' : 'floating point (near-exact)';
+        ctx.fillText(state.prec + ' · ' + levelText + ' · scale = ±' + res.maxAbs.toFixed(2), padL, 16);
+
+        // Update metrics
+        var bits = PREC[state.prec].bits;
+        var vramGB = (state.modelB * bits) / 8;
+        var comp = 16 / bits;
+        var sumAbsErr = 0, sumSig2 = 0, sumErr2 = 0;
+        for (var j = 0; j < w.length; j++) {
+          var err = w[j] - res.q[j];
+          sumAbsErr += Math.abs(err);
+          sumSig2 += w[j] * w[j];
+          sumErr2 += err * err;
+        }
+        var mae = sumAbsErr / w.length;
+        var sqnr = sumErr2 < 1e-12 ? '∞' : (10 * Math.log10(sumSig2 / sumErr2)).toFixed(1) + ' dB';
+
+        document.getElementById('m-bits').textContent = String(bits);
+        document.getElementById('m-vram').textContent = vramGB.toFixed(1) + ' GB';
+        document.getElementById('m-comp').textContent = comp >= 1 ? comp.toFixed(1) + '×' : (1 / comp).toFixed(1) + '× bigger';
+        document.getElementById('m-mae').textContent = mae.toFixed(3);
+        document.getElementById('m-sqnr').textContent = sqnr;
+
+        // VRAM bar (max scale 160 GB)
+        var maxScaleGB = 160;
+        var pct = Math.min(100, Math.max(2, (vramGB / maxScaleGB) * 100));
+        var fill = document.getElementById('vram-fill');
+        fill.style.width = pct.toFixed(1) + '%';
+        fill.style.background = vramGB <= 24 ? 'var(--ok)' : (vramGB <= 80 ? 'var(--warn)' : 'var(--err)');
+        document.getElementById('vram-label').textContent = state.modelB + 'B weights at ' + state.prec + ' ≈ ' + vramGB.toFixed(1) + ' GB (excludes KV cache & overhead)';
+
+        var fitText = vramGB <= 7.5 ? 'fits 8 GB laptop' :
+                      vramGB <= 15 ? 'fits 16 GB GPU / Mac' :
+                      vramGB <= 23 ? 'fits 24 GB RTX 4090' :
+                      vramGB <= 46 ? 'fits 48 GB workstation' :
+                      vramGB <= 78 ? 'fits 80 GB A100/H100' : 'needs multi-GPU (>80 GB)';
+        var fitEl = document.getElementById('vram-fit');
+        fitEl.textContent = fitText;
+        fitEl.style.color = vramGB <= 23 ? 'var(--ok)' : (vramGB <= 78 ? 'var(--warn)' : 'var(--err)');
+      }
+
+      // Render VRAM ticks once
+      var ticksEl = document.getElementById('vram-ticks');
+      [8, 16, 24, 48, 80, 128].forEach(function (gb) {
+        var span = document.createElement('span');
+        span.className = 'vram-tick';
+        span.style.left = ((gb / 160) * 100) + '%';
+        span.textContent = gb + 'G';
+        ticksEl.appendChild(span);
+      });
+
+      function setOutlierFromPointer(ev) {
+        var rect = canvas.getBoundingClientRect();
+        var padL = 44, padR = 20;
+        var plotW = Math.max(1, rect.width - padL - padR);
+        var rel = Math.max(0, Math.min(1, (ev.clientX - rect.left - padL) / plotW));
+        var val = (rel * 2 - 1) * 4.0;
+        state.outlierOn = true;
+        state.outlierVal = Math.abs(val) < 1.3 ? (val < 0 ? -1.8 : 1.8) : val;
+        document.getElementById('outlier-toggle').setAttribute('aria-pressed', 'true');
+        document.getElementById('outlier-toggle').textContent = 'outlier: ' + state.outlierVal.toFixed(1);
+        draw();
+      }
+
+      canvas.addEventListener('pointerdown', function (ev) { dragging = true; setOutlierFromPointer(ev); });
+      canvas.addEventListener('pointermove', function (ev) { if (dragging) setOutlierFromPointer(ev); });
+      window.addEventListener('pointerup', function () { dragging = false; });
+
+      document.getElementById('prec-buttons').addEventListener('click', function (ev) {
+        var btn = ev.target.closest('button[data-prec]');
+        if (!btn) return;
+        state.prec = btn.getAttribute('data-prec');
+        Array.prototype.forEach.call(this.querySelectorAll('button'), function (b) {
+          b.setAttribute('aria-pressed', String(b === btn));
+        });
+        draw();
+      });
+
+      document.getElementById('size-buttons').addEventListener('click', function (ev) {
+        var btn = ev.target.closest('button[data-size]');
+        if (!btn) return;
+        state.modelB = Number(btn.getAttribute('data-size'));
+        Array.prototype.forEach.call(this.querySelectorAll('button'), function (b) {
+          b.setAttribute('aria-pressed', String(b === btn));
+        });
+        draw();
+      });
+
+      document.getElementById('outlier-toggle').addEventListener('click', function () {
+        state.outlierOn = !state.outlierOn;
+        if (state.outlierOn && Math.abs(state.outlierVal) < 2) state.outlierVal = 3.4;
+        this.setAttribute('aria-pressed', String(state.outlierOn));
+        this.textContent = state.outlierOn ? ('outlier: ' + state.outlierVal.toFixed(1)) : 'inject spike';
+        draw();
+      });
+
+      themeBtn.addEventListener('click', function () {
+        var next = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+        applyMode(next, true);
+      });
+      var onSys = function () { if (currentMode === 'system') applyMode('system', false); };
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onSys);
+      else if (typeof mq.addListener === 'function') mq.addListener(onSys);
+
+      window.addEventListener('resize', draw);
+
+      var saved = null;
+      try { saved = localStorage.getItem('theme-mode'); } catch (_) {}
+      applyMode(saved || 'system', false);
+    }());
+  </script>
+</body>
+</html>
