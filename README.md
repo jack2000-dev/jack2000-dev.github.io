@@ -4,7 +4,7 @@ Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featu
 
 ## Visual Lab
 
-The hero visual is a Tensura-inspired cel-shaded anime slime rendered at crisp `850×340` with uniform G-pen ink lineart (analytic field gradients), thin tapered eyes, soft-body spring lobes, bouncy mini-slime droplets, drifting magicule sparkles, and anime sky/starlight backdrops — written in pure safe [Blood](https://github.com/anomalyco/blood) (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~25.4 KB raw / ~10.3 KB gzipped). JavaScript (`assets/wasm-canvas.js`) manages the simulation state and RGBA buffer in Wasm linear memory via `blood_alloc` and draws each frame smoothly onto HTML Canvas.
+The hero visual is a Tensura-inspired Rimuru anime slime powered by a pure safe [Blood](https://github.com/anomalyco/blood) → WebAssembly 24-vertex soft-body spring-ring physics engine (`wasm-lab/lib.blood`, compiled to `assets/visual.wasm` — ~12.2 KB raw / ~5.5 KB gzipped) paired with a native Retina vector Canvas 2D renderer (`assets/wasm-canvas.js`). It features a sloshing inner fluid core, translucent ice-blue membrane, tilted white anime shine ovals, sleek thin curved eyes, drifting magicules, and anime sky/starlight backdrops.
 
 ### Rebuild `assets/visual.wasm`
 
