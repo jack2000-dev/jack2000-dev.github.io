@@ -1,30 +1,19 @@
 namespace wasm_lab
 
-// Rimuru-style soft-body spring-ring physics engine in pure safe Blood.
-// Drives a smooth 24-vertex C-infinity dome contour (1.36 : 1 aspect ratio),
-// a sloshing inner fluid core, and 4 bouncy mini-slime droplets.
+// Animated topographic contour map powered by exact Marching Squares in pure safe Blood.
+// Emits crisp line segments per elevation threshold directly into a caller-owned f32 buffer.
 //
-// State layout (148 f32s):
-//   0..11   Header:   [cx, cy, vx, vy, base_r, squish, squish_v, happy, core_x, core_y, core_vx, core_vy]
-//   12..107 Ring:     24 vertices x 4 [x, y, vx, vy]
-//   108..131 Droplets: 4 droplets x 6 [x, y, vx, vy, radius, active]
-//   132..147 Reserved: scratch / age timers [drop0_age..drop3_age, ...]
+// `pulses` layout (20 f32s):
+//   0..15  4 expanding click pulses x [nx, ny, age, strength]
+//   16..19 4 terrain seed phase offsets
 
-const RING_COUNT: u64 = 24
-const RING_OFFSET: u64 = 12
-const DROP_COUNT: u64 = 4
-const DROP_OFFSET: u64 = 108
-const DROP_AGE_OFFSET: u64 = 132
-const STATE_LEN: u64 = 148
+const LEVEL_COUNT: u64 = 11
+const PULSE_COUNT: u64 = 4
+const PULSE_LEN: u64 = 20
 
-@export("wl_state_len")
-pub fn wl_state_len() -> u32 {
-    STATE_LEN.to_u32()
-}
-
-@export("wl_ring_count")
-pub fn wl_ring_count() -> u32 {
-    RING_COUNT.to_u32()
+@export("wl_level_count")
+pub fn wl_level_count() -> u32 {
+    LEVEL_COUNT.to_u32()
 }
 
 @overflow(wrap)
@@ -40,435 +29,340 @@ priv fn rand_unit(state: u32) -> f32 {
     (state & 0x00ffffff).to_f32() / 16777216.0
 }
 
-priv fn floor_line(h: f32) -> f32 {
-    h * 0.785
-}
-
-priv fn base_radius(w: f32, h: f32) -> f32 {
-    std.f32.min(h * 0.255, w * 0.145)
-}
-
-priv fn rest_offset(theta: f32, br: f32, squish: f32, lean_x: f32) -> (f32, f32) {
-    // Smooth 1.36 : 1 Rimuru dome modeled directly on the reference silhouette:
-    // plump rounded cheeks, gently tapered upper crown, softly flattened sitting base.
-    let ct = std.f32.cos(theta)
-    let st = std.f32.sin(theta) // -1 top crown, +1 bottom base
-
-    let sx = 1.0 + squish * 0.62
-    let sy = 1.0 - squish * 0.44
-
-    // Subtle C-infinity width flare near lower cheeks (no piecewise discontinuity!).
-    let cheek = 1.0 + 0.085 * st - 0.06 * st * st
-    // Gentle round-bottom cushion so he sits comfortably on the floor line.
-    let y_base = if st > 0.0 {
-        st * (1.0 - 0.16 * st)
-    } else {
-        st * (1.0 + 0.02 * (-st))
+priv fn edge_t(v0: f32, v1: f32, iso: f32) -> f32 {
+    let diff = v1 - v0
+    if std.f32.abs(diff) < 0.00001 {
+        return 0.5
     }
+    std.f32.clamp((iso - v0) / diff, 0.0, 1.0)
+}
 
-    let ox = ct * br * 1.36 * cheek * sx + lean_x * (-st + 0.4) * 0.5
-    let oy = y_base * br * sy + (1.0 - sy) * br * 0.80
-    (ox, oy)
+priv fn emit_seg(mut segs: [f32], cursor: u64, max_segs: u64, x0: f32, y0: f32, x1: f32, y1: f32) -> u64 {
+    if cursor >= max_segs {
+        return cursor
+    }
+    let idx = cursor * 4
+    segs[idx] = x0
+    segs[idx + 1] = y0
+    segs[idx + 2] = x1
+    segs[idx + 3] = y1
+    cursor + 1
 }
 
 @export("wl_init")
-pub fn wl_init(mut st: [f32], w: f32, h: f32, seed: u32) -> u32 {
-    if st.len() < STATE_LEN {
+pub fn wl_init(mut pulses: [f32], seed: u32) -> u32 {
+    if pulses.len() < PULSE_LEN {
         return 0
     }
-    let wf = std.f32.max(w, 80.0)
-    let hf = std.f32.max(h, 60.0)
-    let br = base_radius(wf, hf)
-    let cx = wf * 0.5
-    let fy = floor_line(hf)
-    let cy = fy - br * 0.84
     let rng = if seed == 0 { 20261228 } else { seed }
 
-    // Header
-    st[0] = cx
-    st[1] = cy
-    st[2] = 0.0
-    st[3] = 0.0
-    st[4] = br
-    st[5] = 0.0
-    st[6] = 0.0
-    st[7] = 0.0
-    st[8] = cx
-    st[9] = cy + br * 0.08
-    st[10] = 0.0
-    st[11] = 0.0
-
-    // 24 smooth soft-body contour vertices
-    for i in 0..RING_COUNT {
-        let theta = (i.to_f32() / RING_COUNT.to_f32()) * std.f32.TAU
-        let (ox, oy) = rest_offset(theta, br, 0.0, 0.0)
-        let base = RING_OFFSET + i * 4
-        st[base] = cx + ox
-        st[base + 1] = cy + oy
-        st[base + 2] = 0.0
-        st[base + 3] = 0.0
+    // Clear active pulse slots
+    for i in 0..16 {
+        pulses[i] = 0.0
     }
 
-    // 4 playful mini-slime droplets (hidden inside body until bounced)
-    for d in 0..DROP_COUNT {
+    // Seed 4 smooth phase offsets for distinct terrain compositions on reset
+    for k in 0..4 {
         rng = next_rand(rng)
-        let dr = br * (0.14 + rand_unit(rng) * 0.06)
-        let base = DROP_OFFSET + d * 6
-        st[base] = cx
-        st[base + 1] = cy
-        st[base + 2] = 0.0
-        st[base + 3] = 0.0
-        st[base + 4] = dr
-        st[base + 5] = 0.0
-        st[DROP_AGE_OFFSET + d] = 0.0
+        pulses[16 + k] = rand_unit(rng) * std.f32.TAU
     }
 
-    for k in DROP_COUNT..16 {
-        st[DROP_AGE_OFFSET + k] = 0.0
-    }
-
-    RING_COUNT.to_u32()
+    PULSE_COUNT.to_u32()
 }
 
-@export("wl_bounce")
-pub fn wl_bounce(mut st: [f32], w: f32, h: f32, px: f32, _py: f32) -> u32 {
-    if st.len() < STATE_LEN {
+@export("wl_pulse")
+pub fn wl_pulse(mut pulses: [f32], nx: f32, ny: f32, strength: f32) -> u32 {
+    if pulses.len() < PULSE_LEN {
         return 0
     }
-    let wf = std.f32.max(w, 80.0)
-    let hf = std.f32.max(h, 60.0)
-    let cx = st[0]
-    let cy = st[1]
-    let br = st[4]
 
-    let dir = std.f32.clamp((cx - px) / std.f32.max(wf * 0.25, 1.0), -1.0, 1.0)
-    st[2] = st[2] + dir * wf * 0.14
-    st[3] = std.f32.min(st[3], 0.0) - hf * 1.15
-    st[5] = -0.22
-    st[6] = -1.9
-    st[7] = 1.75
+    // Pick first inactive slot, or recycle the oldest active slot
+    let slot: u64 = 0
+    let oldest_age: f32 = -1.0
+    let found_idle = false
 
-    // Give ring vertices a cheerful outward + upward jelly ripple
-    for i in 0..RING_COUNT {
-        let base = RING_OFFSET + i * 4
-        let vx = st[base] - cx
-        let vy = st[base + 1] - cy
-        let dist = std.f32.sqrt(vx * vx + vy * vy + 1.0)
-        st[base + 2] = st[base + 2] + (vx / dist) * br * 0.9 + dir * wf * 0.08
-        st[base + 3] = st[base + 3] + (vy / dist) * br * 0.6 - hf * 0.85
+    for i in 0..PULSE_COUNT {
+        let base = i * 4
+        let str_v = pulses[base + 3]
+        let age = pulses[base + 2]
+        if str_v <= 0.001 && !found_idle {
+            slot = i
+            found_idle = true
+        } else if !found_idle && age > oldest_age {
+            oldest_age = age
+            slot = i
+        }
     }
 
-    // Pop 4 mini-slime droplets out into playful arcs
-    let spread: [f32; 4] = [-1.25, -0.58, 0.62, 1.28]
-    for d in 0..DROP_COUNT {
-        let base = DROP_OFFSET + d * 6
-        let sx = spread[d]
-        st[base] = cx + sx * br * 0.92
-        st[base + 1] = cy - br * 0.32
-        st[base + 2] = sx * wf * 0.23 + dir * wf * 0.06
-        st[base + 3] = -hf * (0.95 + (d % 2).to_f32() * 0.24)
-        st[base + 5] = 1.0
-        st[DROP_AGE_OFFSET + d] = 0.0
-    }
-
+    let b = slot * 4
+    pulses[b] = std.f32.clamp(nx, 0.0, 1.0)
+    pulses[b + 1] = std.f32.clamp(ny, 0.0, 1.0)
+    pulses[b + 2] = 0.0
+    pulses[b + 3] = std.f32.clamp(strength, 0.05, 1.5)
     1
 }
 
-@export("wl_step")
-pub fn wl_step(
-    mut st: [f32],
-    w: f32,
-    h: f32,
+priv fn elevation(
+    xn: f32,
+    yn: f32,
+    aspect: f32,
+    time: f32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+) -> f32 {
+    // Stretch X by aspect so ridges stay isotropic and natural on wide viewports
+    let sx = xn * aspect
+    let sy = yn
+
+    // Subtle domain warp creates flowing Swiss/Japanese relief-map ridges & saddles
+    let wx = sx + 0.14 * std.f32.sin(sy * 4.4 + time * 0.24 + p0) + 0.06 * std.f32.cos(sx * 3.1 - time * 0.19 + p1)
+    let wy = sy + 0.12 * std.f32.cos(sx * 3.8 - time * 0.21 + p2) + 0.05 * std.f32.sin(sy * 5.2 + time * 0.17 + p3)
+
+    let h1 = std.f32.sin(wx * 2.95 + p0 + time * 0.16) * std.f32.cos(wy * 3.45 + p1 - time * 0.13)
+    let h2 = std.f32.sin((wx * 1.9 + wy * 2.7) * 1.65 + p2 + time * 0.21) * 0.56
+    let h3 = std.f32.cos((wx * 4.2 - wy * 3.1) * 1.10 + p3 - time * 0.18) * 0.26
+
+    // Two gentle Gaussian peaks give dramatic, memorable summit loops
+    let dx_a = sx - (0.31 * aspect + std.f32.sin(time * 0.14 + p0) * 0.12)
+    let dy_a = sy - (0.46 + std.f32.cos(time * 0.12 + p1) * 0.08)
+    let peak_a = 0.62 * (1.0 / (1.0 + (dx_a * dx_a + dy_a * dy_a) * 5.2))
+
+    let dx_b = sx - (0.72 * aspect + std.f32.cos(time * 0.13 + p2) * 0.11)
+    let dy_b = sy - (0.54 + std.f32.sin(time * 0.15 + p3) * 0.09)
+    let peak_b = 0.52 * (1.0 / (1.0 + (dx_b * dx_b + dy_b * dy_b) * 6.0))
+
+    h1 * 0.58 + h2 * 0.44 + h3 * 0.24 + peak_a + peak_b - 0.34
+}
+
+@export("wl_contours")
+pub fn wl_contours(
+    mut pulses: [f32],
+    mut field: [f32],
+    mut segs: [f32],
+    mut counts: [u32],
+    cols: u32,
+    rows: u32,
+    width: f32,
+    height: f32,
     dt: f32,
     time: f32,
     px: f32,
     py: f32,
     pactive: f32,
-    pdown: f32,
 ) -> u32 {
-    if st.len() < STATE_LEN {
+    let cu = cols.to_u64()
+    let ru = rows.to_u64()
+    if cu < 3 || ru < 3 || pulses.len() < PULSE_LEN || counts.len() < LEVEL_COUNT {
         return 0
     }
-    let wf = std.f32.max(w, 80.0)
-    let hf = std.f32.max(h, 60.0)
-    let step = std.f32.clamp(dt, 0.001, 0.035)
-    let fy = floor_line(hf)
-    let br = st[4]
-    let rest_y = fy - br * 0.84
-    let home_x = wf * 0.5
-    let gravity = hf * 3.05
-
-    let cx = st[0]
-    let cy = st[1]
-    let vx = st[2]
-    let vy = st[3]
-    let sq = st[5]
-    let sqv = st[6]
-    let happy = std.f32.max(0.0, st[7] - step)
-
-    // Gentle idle drift + spring return to center stage
-    let target_x = home_x + std.f32.sin(time * 0.65) * br * 0.14
-    let ax = (target_x - cx) * 5.2 - vx * 3.0
-    let ay = gravity
-
-    if pactive > 0.5 {
-        let dx = px - cx
-        let dy = py - cy
-        let dist = std.f32.sqrt(dx * dx + dy * dy + 1.0)
-        if pdown > 0.5 {
-            ax = ax + (dx * 15.0 - vx * 2.4)
-            ay = ay + (dy * 11.0 - gravity * 0.68)
-            happy = std.f32.max(happy, 0.60)
-        } else if dist < br * 2.6 {
-            let pull = (1.0 - dist / (br * 2.6)) * 11.0
-            ax = ax + (dx / dist) * pull * 4.2
-            sqv = sqv + (dy / dist) * pull * 0.05 * step
-        }
+    let grid_n = cu * ru
+    if field.len() < grid_n {
+        return 0
+    }
+    let max_segs = segs.len() / 4
+    if max_segs < 4 {
+        return 0
     }
 
-    vx = vx + ax * step
-    vy = vy + ay * step
-    cx = cx + vx * step
-    cy = cy + vy * step
+    let step = std.f32.clamp(dt, 0.0, 0.05)
+    let wf = std.f32.max(width, 1.0)
+    let hf = std.f32.max(height, 1.0)
+    let aspect = wf / hf
 
-    let pad_x = br * 1.42
-    if cx < pad_x {
-        cx = pad_x
-        vx = std.f32.abs(vx) * 0.52
-        sqv = sqv - 1.2
-    } else if cx > wf - pad_x {
-        cx = wf - pad_x
-        vx = -std.f32.abs(vx) * 0.52
-        sqv = sqv - 1.2
-    }
-
-    if cy >= rest_y {
-        let impact = vy
-        cy = rest_y
-        if impact > hf * 0.09 {
-            vy = -impact * 0.34
-            sqv = sqv + std.f32.clamp((impact / hf) * 3.2, 0.35, 3.6)
-        } else {
-            vy = 0.0
-        }
-        vx = vx * std.f32.clamp(1.0 - step * 3.8, 0.72, 0.99)
-    }
-    if cy < br * 0.95 {
-        cy = br * 0.95
-        vy = std.f32.abs(vy) * 0.35
-    }
-
-    // Gentle idle breathing squish oscillator
-    let breath = std.f32.sin(time * 2.15) * 0.045
-    let sq_acc = (breath - sq) * 82.0 - sqv * 7.6
-    sqv = sqv + sq_acc * step
-    sq = std.f32.clamp(sq + sqv * step, -0.30, 0.34)
-
-    // Sloshing inner fluid core lags softly behind body velocity
-    let core_tx = cx + std.f32.clamp(-vx * 0.045, -br * 0.22, br * 0.22)
-    let core_ty = cy + br * 0.08 + std.f32.clamp(-vy * 0.025, -br * 0.14, br * 0.14)
-    let core_x = st[8]
-    let core_y = st[9]
-    let core_vx = st[10]
-    let core_vy = st[11]
-    core_vx = core_vx + ((core_tx - core_x) * 42.0 - core_vx * 7.2) * step
-    core_vy = core_vy + ((core_ty - core_y) * 42.0 - core_vy * 7.2) * step
-    core_x = std.f32.clamp(core_x + core_vx * step, cx - br * 0.35, cx + br * 0.35)
-    core_y = std.f32.clamp(core_y + core_vy * step, cy - br * 0.25, cy + br * 0.35)
-
-    st[0] = cx
-    st[1] = cy
-    st[2] = vx
-    st[3] = vy
-    st[5] = sq
-    st[6] = sqv
-    st[7] = happy
-    st[8] = core_x
-    st[9] = core_y
-    st[10] = core_vx
-    st[11] = core_vy
-
-    // 2 substeps for rock-solid soft-body jelly ring physics (never folds or explodes)
-    let sub_dt = step * 0.5
-    let lean_x = std.f32.clamp(vx * 0.09, -br * 0.28, br * 0.28)
-    let k_shape: f32 = 165.0
-    let k_neighbor: f32 = 58.0
-    let damp: f32 = 10.5
-    let max_v = std.f32.max(wf, hf) * 2.4
-
-    for _sub in 0..2 {
-        for i in 0..RING_COUNT {
-            let prev_i = (i + RING_COUNT - 1) % RING_COUNT
-            let next_i = (i + 1) % RING_COUNT
-            let base = RING_OFFSET + i * 4
-            let p_base = RING_OFFSET + prev_i * 4
-            let n_base = RING_OFFSET + next_i * 4
-
-            let x = st[base]
-            let y = st[base + 1]
-            let rvx = st[base + 2]
-            let rvy = st[base + 3]
-
-            let theta = (i.to_f32() / RING_COUNT.to_f32()) * std.f32.TAU
-            let (ox, oy) = rest_offset(theta, br, sq, lean_x)
-            let tx = cx + ox
-            let ty = cy + oy
-
-            // Shape-matching spring + neighbor surface tension smoothing
-            let mid_x = (st[p_base] + st[n_base]) * 0.5
-            let mid_y = (st[p_base + 1] + st[n_base + 1]) * 0.5
-            let fax = (tx - x) * k_shape + (mid_x - x) * k_neighbor - rvx * damp
-            let fay = (ty - y) * k_shape + (mid_y - y) * k_neighbor - rvy * damp
-
-            // Gentle local pointer poke/stretch on nearby contour vertices
-            if pactive > 0.5 {
-                let mdx = x - px
-                let mdy = y - py
-                let md2 = mdx * mdx + mdy * mdy
-                let poke_r = br * 1.15
-                if md2 < poke_r * poke_r && md2 > 1.0 {
-                    let md = std.f32.sqrt(md2)
-                    let f = 1.0 - md / poke_r
-                    if pdown > 0.5 {
-                        fax = fax - (mdx / md) * f * br * 16.0
-                        fay = fay - (mdy / md) * f * br * 16.0
-                    } else {
-                        fax = fax + (mdx / md) * f * br * 4.5
-                        fay = fay + (mdy / md) * f * br * 4.5
-                    }
-                }
-            }
-
-            rvx = std.f32.clamp(rvx + fax * sub_dt, -max_v, max_v)
-            rvy = std.f32.clamp(rvy + fay * sub_dt, -max_v, max_v)
-            x = x + rvx * sub_dt
-            y = y + rvy * sub_dt
-
-            // Clamp contour inside safe floor & viewport bounds (soft flat bottom!)
-            if y > fy {
-                y = fy
-                if rvy > 0.0 { rvy = -rvy * 0.25 }
-            }
-            if y < 4.0 {
-                y = 4.0
-                if rvy < 0.0 { rvy = -rvy * 0.25 }
-            }
-            x = std.f32.clamp(x, 4.0, wf - 4.0)
-
-            // Guard against vertex collapsing across body center
-            let max_dist = br * 2.15
-            let rx_d = x - cx
-            let ry_d = y - cy
-            let rd2 = rx_d * rx_d + ry_d * ry_d
-            if rd2 > max_dist * max_dist {
-                let s = max_dist / std.f32.sqrt(rd2)
-                x = cx + rx_d * s
-                y = cy + ry_d * s
-            }
-
-            st[base] = x
-            st[base + 1] = y
-            st[base + 2] = rvx
-            st[base + 3] = rvy
-        }
-    }
-
-    // Update 4 bouncy mini-slime droplets
-    for d in 0..DROP_COUNT {
-        let base = DROP_OFFSET + d * 6
-        let active = st[base + 5]
-        if active > 0.5 {
-            let dr = st[base + 4]
-            let age = st[DROP_AGE_OFFSET + d] + step
-            let dx = st[base]
-            let dy = st[base + 1]
-            let dvx = st[base + 2]
-            let dvy = st[base + 3]
-
-            if age < 1.9 {
-                dvy = dvy + gravity * 0.88 * step
-                dx = dx + dvx * step
-                dy = dy + dvy * step
-
-                let d_floor = fy - dr
-                if dy >= d_floor {
-                    dy = d_floor
-                    dvy = -std.f32.abs(dvy) * 0.54
-                    dvx = dvx * 0.82
-                }
-                let d_pad = dr + 6.0
-                if dx < d_pad {
-                    dx = d_pad
-                    dvx = std.f32.abs(dvx) * 0.65
-                } else if dx > wf - d_pad {
-                    dx = wf - d_pad
-                    dvx = -std.f32.abs(dvx) * 0.65
-                }
+    // Advance click shockwave pulses
+    for i in 0..PULSE_COUNT {
+        let b = i * 4
+        if pulses[b + 3] > 0.001 {
+            let age = pulses[b + 2] + step
+            if age > 3.6 {
+                pulses[b + 2] = 0.0
+                pulses[b + 3] = 0.0
             } else {
-                // Float gently back into the main slime body
-                let hdx = cx - dx
-                let hdy = cy - dy
-                let hdist = std.f32.sqrt(hdx * hdx + hdy * hdy)
-                dvx = dvx + (hdx * 12.0 - dvx * 4.5) * step
-                dvy = dvy + (hdy * 12.0 - dvy * 4.5) * step
-                dx = dx + dvx * step
-                dy = dy + dvy * step
-                if hdist < br * 0.45 || age > 3.8 {
-                    active = 0.0
-                }
+                pulses[b + 2] = age
             }
-
-            st[base] = dx
-            st[base + 1] = dy
-            st[base + 2] = dvx
-            st[base + 3] = dvy
-            st[base + 5] = active
-            st[DROP_AGE_OFFSET + d] = age
         }
     }
 
-    RING_COUNT.to_u32()
+    let p0 = pulses[16]
+    let p1 = pulses[17]
+    let p2 = pulses[18]
+    let p3 = pulses[19]
+
+    let pointer_on = pactive > 0.5
+    let pnx = px / wf
+    let pny = py / hf
+    let inv_c = 1.0 / (cols - 1).to_f32()
+    let inv_r = 1.0 / (rows - 1).to_f32()
+
+    // 1. Sample elevation field
+    for ry in 0..ru {
+        let yn = ry.to_f32() * inv_r
+        let row = ry * cu
+        for rx in 0..cu {
+            let xn = rx.to_f32() * inv_c
+            let h = elevation(xn, yn, aspect, time, p0, p1, p2, p3)
+
+            // Smooth pointer hill sculpts contour lines organically around the cursor
+            if pointer_on {
+                let dpx = (xn - pnx) * aspect
+                let dpy = yn - pny
+                let dp2 = dpx * dpx + dpy * dpy
+                if dp2 < 0.72 {
+                    h = h + 0.58 / (1.0 + dp2 * 14.5)
+                }
+            }
+
+            // Expanding damped ring ripples from click pulses
+            for i in 0..PULSE_COUNT {
+                let b = i * 4
+                let amp = pulses[b + 3]
+                if amp > 0.001 {
+                    let age = pulses[b + 2]
+                    let dx = (xn - pulses[b]) * aspect
+                    let dy = yn - pulses[b + 1]
+                    let dist = std.f32.sqrt(dx * dx + dy * dy + 0.0001)
+                    let radius = age * 0.62
+                    let delta = dist - radius
+                    let env = 1.0 / (1.0 + delta * delta * 36.0)
+                    let fade = std.f32.max(0.0, 1.0 - age / 3.6)
+                    h = h + std.f32.sin(delta * 26.0) * env * fade * fade * amp * 0.62
+                }
+            }
+
+            field[row + rx] = h
+        }
+    }
+
+    // 2. Extract contour line segments via exact Marching Squares
+    let cell_w = wf * inv_c
+    let cell_h = hf * inv_r
+    let total_cursor: u64 = 0
+
+    for lv in 0..LEVEL_COUNT {
+        let iso = -0.82 + (lv.to_f32() / (LEVEL_COUNT - 1).to_f32()) * 1.72
+        let lv_start = total_cursor
+
+        for ry in 0..(ru - 1) {
+            let y0 = ry.to_f32() * cell_h
+            let y1 = y0 + cell_h
+            let r0 = ry * cu
+            let r1 = r0 + cu
+
+            for rx in 0..(cu - 1) {
+                let v_tl = field[r0 + rx]
+                let v_tr = field[r0 + rx + 1]
+                let v_br = field[r1 + rx + 1]
+                let v_bl = field[r1 + rx]
+
+                // Fast reject when all 4 corners lie on the same side of the threshold
+                let min_v = std.f32.min(std.f32.min(v_tl, v_tr), std.f32.min(v_br, v_bl))
+                let max_v = std.f32.max(std.f32.max(v_tl, v_tr), std.f32.max(v_br, v_bl))
+                if iso < min_v || iso > max_v {
+                    continue
+                }
+
+                let idx: u32 = 0
+                if v_tl >= iso { idx = idx | 8 }
+                if v_tr >= iso { idx = idx | 4 }
+                if v_br >= iso { idx = idx | 2 }
+                if v_bl >= iso { idx = idx | 1 }
+
+                if idx == 0 || idx == 15 {
+                    continue
+                }
+
+                let x0 = rx.to_f32() * cell_w
+                let x1 = x0 + cell_w
+
+                // Interpolated edge crossing points (top, right, bottom, left)
+                let top_x = x0 + edge_t(v_tl, v_tr, iso) * cell_w
+                let right_y = y0 + edge_t(v_tr, v_br, iso) * cell_h
+                let bot_x = x0 + edge_t(v_bl, v_br, iso) * cell_w
+                let left_y = y0 + edge_t(v_tl, v_bl, iso) * cell_h
+
+                match idx {
+                    1 | 14 => {
+                        total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, bot_x, y1)
+                    }
+                    2 | 13 => {
+                        total_cursor = emit_seg(mut segs, total_cursor, max_segs, bot_x, y1, x1, right_y)
+                    }
+                    3 | 12 => {
+                        total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, x1, right_y)
+                    }
+                    4 | 11 => {
+                        total_cursor = emit_seg(mut segs, total_cursor, max_segs, top_x, y0, x1, right_y)
+                    }
+                    5 => {
+                        // Saddle resolved cleanly using cell center average
+                        let center = (v_tl + v_tr + v_br + v_bl) * 0.25
+                        if center >= iso {
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, top_x, y0)
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, bot_x, y1, x1, right_y)
+                        } else {
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, bot_x, y1)
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, top_x, y0, x1, right_y)
+                        }
+                    }
+                    6 | 9 => {
+                        total_cursor = emit_seg(mut segs, total_cursor, max_segs, top_x, y0, bot_x, y1)
+                    }
+                    7 | 8 => {
+                        total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, top_x, y0)
+                    }
+                    10 => {
+                        let center = (v_tl + v_tr + v_br + v_bl) * 0.25
+                        if center >= iso {
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, bot_x, y1)
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, top_x, y0, x1, right_y)
+                        } else {
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, x0, left_y, top_x, y0)
+                            total_cursor = emit_seg(mut segs, total_cursor, max_segs, bot_x, y1, x1, right_y)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        counts[lv] = (total_cursor - lv_start).to_u32()
+    }
+
+    total_cursor.to_u32()
 }
 
-test "state length and ring count match layout" {
-    assert wl_state_len() == 148
-    assert wl_ring_count() == 24
+test "level count matches constant" {
+    assert wl_level_count() == 11
 }
 
-test "init creates smooth bounded Rimuru dome contour" {
-    let st = Vec.filled<f32>(148, 0.0)
-    assert wl_init(mut st, 680.0, 270.0, 42) == 24
-    let br = st[4]
-    assert br > 40.0
-    for i in 0..148 {
-        assert std.f32.is_finite(st[i])
-    }
-    // Rightmost ring vertex (index 0) and leftmost (index 12) span ~2.72 * br
-    let width_span = st[RING_OFFSET] - st[RING_OFFSET + 12 * 4]
-    assert width_span > br * 2.3 && width_span < br * 3.1
-}
+test "init pulse and contours produce finite bounded segments" {
+    let pulses = Vec.filled<f32>(20, 0.0)
+    let field = Vec.filled<f32>(48 * 20, 0.0)
+    let segs = Vec.filled<f32>(6000 * 4, 0.0)
+    let counts = Vec.filled<u32>(11, 0)
 
-test "60 frames with bounce and drag stay finite and bounded" {
-    let st = Vec.filled<f32>(148, 0.0)
-    assert wl_init(mut st, 680.0, 270.0, 7) == 24
-    assert wl_bounce(mut st, 680.0, 270.0, 320.0, 160.0) == 1
-    assert st[3] < -100.0
-    assert st[7] > 1.0
-    assert st[DROP_OFFSET + 5] == 1.0
+    assert wl_init(mut pulses, 1234) == 4
+    assert wl_pulse(mut pulses, 0.5, 0.5, 0.85) == 1
 
-    for f in 0..60 {
-        let t = f.to_f32() * 0.016
-        let pdown = if f > 20 && f < 35 { 1.0 } else { 0.0 }
-        let px = 340.0 + std.f32.sin(t * 5.0) * 60.0
-        assert wl_step(mut st, 680.0, 270.0, 0.016, t, px, 140.0, 1.0, pdown) == 24
-    }
+    let total = wl_contours(mut pulses, mut field, mut segs, mut counts, 48, 20, 680.0, 270.0, 0.016, 1.2, 340.0, 135.0, 1.0)
+    assert total > 80
 
-    for i in 0..148 {
-        assert std.f32.is_finite(st[i])
+    let sum_counts: u32 = 0
+    let active_levels: u32 = 0
+    for lv in 0..11 {
+        sum_counts += counts[lv]
+        if counts[lv] > 0 { active_levels += 1 }
     }
-    for v in 0..RING_COUNT {
-        let b = RING_OFFSET + v * 4
-        assert st[b] >= 0.0 && st[b] <= 680.0
-        assert st[b + 1] >= 0.0 && st[b + 1] <= 270.0
+    assert sum_counts == total
+    assert active_levels >= 4
+
+    for i in 0..total.to_u64() {
+        let b = i * 4
+        assert std.f32.is_finite(segs[b]) && segs[b] >= -0.01 && segs[b] <= 680.01
+        assert std.f32.is_finite(segs[b + 1]) && segs[b + 1] >= -0.01 && segs[b + 1] <= 270.01
+        assert std.f32.is_finite(segs[b + 2]) && segs[b + 2] >= -0.01 && segs[b + 2] <= 680.01
+        assert std.f32.is_finite(segs[b + 3]) && segs[b + 3] >= -0.01 && segs[b + 3] <= 270.01
     }
 }
