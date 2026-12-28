@@ -1,23 +1,14 @@
 namespace wasm_lab
 
-// 2D incompressible Stable Fluids (Jos Stam) with vorticity confinement
-// for Japanese sumi-e ink in water — pure safe Blood, zero unsafe, zero GC.
+// Minimalist 3D perspective wave ribbon & dot-matrix terrain in pure safe Blood.
+// Projects a grid of undulating waves back-to-front into [sx, sy, depth, elev] quads.
 //
-// Single contiguous state buffer of 9 * w * h floats:
-//   Plane 0: u      (velocity X)
-//   Plane 1: v      (velocity Y)
-//   Plane 2: u_tmp  (scratch)
-//   Plane 3: v_tmp  (scratch)
-//   Plane 4: div    (divergence / curl scratch)
-//   Plane 5: p      (pressure)
-//   Plane 6: dye_a  (primary sumi-e ink density)
-//   Plane 7: dye_b  (secondary mineral indigo / ice-silver ink density)
-//   Plane 8: d_tmp  (dye advection scratch)
+// `pulses` layout (20 f32s):
+//   0..15  4 expanding click ripple slots x [ux, uz, age, strength]
+//   16..19 4 wave phase offsets seeded by wl_init
 
-@export("wl_state_len")
-pub fn wl_state_len(w: u32, h: u32) -> u32 {
-    (w.to_u64() * h.to_u64() * 9).to_u32()
-}
+const PULSE_COUNT: u64 = 4
+const PULSE_LEN: u64 = 20
 
 @overflow(wrap)
 priv fn next_rand(state: u32) -> u32 {
@@ -32,437 +23,221 @@ priv fn rand_unit(state: u32) -> f32 {
     (state & 0x00ffffff).to_f32() / 16777216.0
 }
 
-priv fn to_byte(v: f32) -> u8 {
-    let clamped = std.f32.clamp(v, 0.0, 1.0)
-    (clamped * 255.0 + 0.5).to_u8()
-}
-
-priv fn bilerp_sample(st: [f32], plane_off: u64, wu: u64, hu: u64, fx: f32, fy: f32) -> f32 {
-    let max_x = (wu - 1).to_f32() - 0.001
-    let max_y = (hu - 1).to_f32() - 0.001
-    let sx = std.f32.clamp(fx, 0.5, max_x)
-    let sy = std.f32.clamp(fy, 0.5, max_y)
-
-    let x0 = std.f32.floor(sx).to_u64()
-    let y0 = std.f32.floor(sy).to_u64()
-    let x1 = if x0 + 1 < wu { x0 + 1 } else { wu - 1 }
-    let y1 = if y0 + 1 < hu { y0 + 1 } else { hu - 1 }
-
-    let tx = sx - x0.to_f32()
-    let ty = sy - y0.to_f32()
-    let itx = 1.0 - tx
-    let ity = 1.0 - ty
-
-    let r0 = plane_off + y0 * wu
-    let r1 = plane_off + y1 * wu
-    let c00 = st[r0 + x0]
-    let c10 = st[r0 + x1]
-    let c01 = st[r1 + x0]
-    let c11 = st[r1 + x1]
-
-    (c00 * itx + c10 * tx) * ity + (c01 * itx + c11 * tx) * ty
-}
-
-priv fn set_bounds_vel(mut st: [f32], u_off: u64, v_off: u64, wu: u64, hu: u64) {
-    let last_y = (hu - 1) * wu
-    for x in 1..(wu - 1) {
-        st[u_off + x] = st[u_off + wu + x] * 0.5
-        st[u_off + last_y + x] = st[u_off + last_y - wu + x] * 0.5
-        st[v_off + x] = -st[v_off + wu + x] * 0.25
-        st[v_off + last_y + x] = -st[v_off + last_y - wu + x] * 0.25
-    }
-    for y in 1..(hu - 1) {
-        let row = y * wu
-        st[u_off + row] = -st[u_off + row + 1] * 0.25
-        st[u_off + row + wu - 1] = -st[u_off + row + wu - 2] * 0.25
-        st[v_off + row] = st[v_off + row + 1] * 0.5
-        st[v_off + row + wu - 1] = st[v_off + row + wu - 2] * 0.5
-    }
-}
-
-priv fn set_bounds_scalar(mut st: [f32], off: u64, wu: u64, hu: u64) {
-    let last_y = (hu - 1) * wu
-    for x in 1..(wu - 1) {
-        st[off + x] = st[off + wu + x]
-        st[off + last_y + x] = st[off + last_y - wu + x]
-    }
-    for y in 0..hu {
-        let row = y * wu
-        st[off + row] = st[off + row + 1]
-        st[off + row + wu - 1] = st[off + row + wu - 2]
-    }
-}
-
-priv fn advect_plane(
-    mut st: [f32],
-    src_off: u64,
-    dst_off: u64,
-    u_off: u64,
-    v_off: u64,
-    wu: u64,
-    hu: u64,
-    dt_scale: f32,
-    decay: f32,
-    min_val: f32,
-    max_val: f32,
-) {
-    for y in 1..(hu - 1) {
-        let yf = y.to_f32()
-        let row = y * wu
-        for x in 1..(wu - 1) {
-            let idx = row + x
-            let bx = x.to_f32() - st[u_off + idx] * dt_scale
-            let by = yf - st[v_off + idx] * dt_scale
-            let val = bilerp_sample(st, src_off, wu, hu, bx, by) * decay
-            st[dst_off + idx] = std.f32.clamp(val, min_val, max_val)
-        }
-    }
-}
-
-priv fn copy_plane(mut st: [f32], src_off: u64, dst_off: u64, n: u64) {
-    for i in 0..n {
-        st[dst_off + i] = st[src_off + i]
-    }
-}
-
-priv fn project(mut st: [f32], wu: u64, hu: u64, n: u64) {
-    let u_off: u64 = 0
-    let v_off = n
-    let div_off = n * 4
-    let p_off = n * 5
-
-    for y in 1..(hu - 1) {
-        let row = y * wu
-        for x in 1..(wu - 1) {
-            let idx = row + x
-            let du = st[u_off + idx + 1] - st[u_off + idx - 1]
-            let dv = st[v_off + idx + wu] - st[v_off + idx - wu]
-            st[div_off + idx] = -0.5 * (du + dv)
-            st[p_off + idx] = 0.0
-        }
-    }
-    set_bounds_scalar(mut st, div_off, wu, hu)
-    set_bounds_scalar(mut st, p_off, wu, hu)
-
-    // 10 Gauss-Seidel pressure relaxation iterations
-    for _iter in 0..10 {
-        for y in 1..(hu - 1) {
-            let row = y * wu
-            for x in 1..(wu - 1) {
-                let idx = row + x
-                let sum_p = st[p_off + idx - 1] + st[p_off + idx + 1] + st[p_off + idx - wu] + st[p_off + idx + wu]
-                st[p_off + idx] = (st[div_off + idx] + sum_p) * 0.25
-            }
-        }
-        set_bounds_scalar(mut st, p_off, wu, hu)
-    }
-
-    for y in 1..(hu - 1) {
-        let row = y * wu
-        for x in 1..(wu - 1) {
-            let idx = row + x
-            let dpx = 0.5 * (st[p_off + idx + 1] - st[p_off + idx - 1])
-            let dpy = 0.5 * (st[p_off + idx + wu] - st[p_off + idx - wu])
-            st[u_off + idx] = std.f32.clamp(st[u_off + idx] - dpx, -42.0, 42.0)
-            st[v_off + idx] = std.f32.clamp(st[v_off + idx] - dpy, -42.0, 42.0)
-        }
-    }
-    set_bounds_vel(mut st, u_off, v_off, wu, hu)
-}
-
-@export("wl_splat")
-pub fn wl_splat(
-    mut st: [f32],
-    w: u32,
-    h: u32,
-    cx: f32,
-    cy: f32,
-    fx: f32,
-    fy: f32,
-    radius: f32,
-    amt_a: f32,
-    amt_b: f32,
-) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    let n = wu * hu
-    if wu < 4 || hu < 4 || st.len() < n * 9 {
-        return 0
-    }
-
-    let r = std.f32.max(radius, 1.5)
-    let r2 = r * r
-    let x0 = std.f32.clamp(std.f32.floor(cx - r), 1.0, (wu - 2).to_f32()).to_u64()
-    let x1 = std.f32.clamp(std.f32.ceil(cx + r), 1.0, (wu - 2).to_f32()).to_u64()
-    let y0 = std.f32.clamp(std.f32.floor(cy - r), 1.0, (hu - 2).to_f32()).to_u64()
-    let y1 = std.f32.clamp(std.f32.ceil(cy + r), 1.0, (hu - 2).to_f32()).to_u64()
-
-    let u_off: u64 = 0
-    let v_off = n
-    let da_off = n * 6
-    let db_off = n * 7
-
-    let touched: u32 = 0
-    for y in y0..=y1 {
-        let row = y * wu
-        let dy = y.to_f32() - cy
-        let dy2 = dy * dy
-        for x in x0..=x1 {
-            let dx = x.to_f32() - cx
-            let d2 = dx * dx + dy2
-            if d2 < r2 {
-                let t = 1.0 - d2 / r2
-                let falloff = t * t
-                let idx = row + x
-                st[u_off + idx] = std.f32.clamp(st[u_off + idx] + fx * falloff, -42.0, 42.0)
-                st[v_off + idx] = std.f32.clamp(st[v_off + idx] + fy * falloff, -42.0, 42.0)
-                st[da_off + idx] = std.f32.clamp(st[da_off + idx] + amt_a * falloff, 0.0, 4.0)
-                st[db_off + idx] = std.f32.clamp(st[db_off + idx] + amt_b * falloff, 0.0, 4.0)
-                touched += 1
-            }
-        }
-    }
-
-    touched
-}
-
 @export("wl_init")
-pub fn wl_init(mut st: [f32], w: u32, h: u32, seed: u32) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    let n = wu * hu
-    if wu < 4 || hu < 4 || st.len() < n * 9 {
+pub fn wl_init(mut pulses: [f32], seed: u32) -> u32 {
+    if pulses.len() < PULSE_LEN {
         return 0
     }
-    let total = n * 9
-    for i in 0..total {
-        st[i] = 0.0
+    let rng = if seed == 0 { 20261228 } else { seed }
+
+    for i in 0..16 {
+        pulses[i] = 0.0
+    }
+    for k in 0..4 {
+        rng = next_rand(rng)
+        pulses[16 + k] = rand_unit(rng) * std.f32.TAU
     }
 
-    let rng = if seed == 0 { 20261228 } else { seed }
-    let wf = w.to_f32()
-    let hf = h.to_f32()
+    PULSE_COUNT.to_u32()
+}
 
-    // Seed 3 graceful opposing curling sumi-e plumes
-    rng = next_rand(rng)
-    let j1 = (rand_unit(rng) - 0.5) * hf * 0.14
-    rng = next_rand(rng)
-    let j2 = (rand_unit(rng) - 0.5) * hf * 0.14
-    rng = next_rand(rng)
-    let j3 = (rand_unit(rng) - 0.5) * hf * 0.12
+@export("wl_pulse")
+pub fn wl_pulse(mut pulses: [f32], ux: f32, uz: f32, strength: f32) -> u32 {
+    if pulses.len() < PULSE_LEN {
+        return 0
+    }
 
-    let _t1 = wl_splat(mut st, w, h, wf * 0.22, hf * 0.52 + j1, 24.0, -9.0, hf * 0.19, 1.55, 0.45)
-    let _t2 = wl_splat(mut st, w, h, wf * 0.78, hf * 0.48 + j2, -24.0, 9.0, hf * 0.19, 0.65, 1.55)
-    let _t3 = wl_splat(mut st, w, h, wf * 0.50, hf * 0.66 + j3, 12.0, -18.0, hf * 0.15, 1.15, 0.85)
+    let slot: u64 = 0
+    let oldest_age: f32 = -1.0
+    let found_idle = false
+
+    for i in 0..PULSE_COUNT {
+        let base = i * 4
+        let str_v = pulses[base + 3]
+        let age = pulses[base + 2]
+        if str_v <= 0.001 && !found_idle {
+            slot = i
+            found_idle = true
+        } else if !found_idle && age > oldest_age {
+            oldest_age = age
+            slot = i
+        }
+    }
+
+    let b = slot * 4
+    pulses[b] = std.f32.clamp(ux, -1.0, 1.0)
+    pulses[b + 1] = std.f32.clamp(uz, -1.0, 1.0)
+    pulses[b + 2] = 0.0
+    pulses[b + 3] = std.f32.clamp(strength, 0.05, 1.5)
     1
 }
 
-@export("wl_step")
-pub fn wl_step(mut st: [f32], w: u32, h: u32, dt: f32, _time: f32) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    let n = wu * hu
-    if wu < 4 || hu < 4 || st.len() < n * 9 {
+@export("wl_project")
+pub fn wl_project(
+    mut pulses: [f32],
+    mut out: [f32],
+    cols: u32,
+    rows: u32,
+    width: f32,
+    height: f32,
+    dt: f32,
+    time: f32,
+    px: f32,
+    py: f32,
+    pactive: f32,
+) -> u32 {
+    let cu = cols.to_u64()
+    let ru = rows.to_u64()
+    if cu < 2 || ru < 2 || pulses.len() < PULSE_LEN {
+        return 0
+    }
+    let count = cu * ru
+    if out.len() < count * 4 {
         return 0
     }
 
-    let step = std.f32.clamp(dt, 0.002, 0.04)
-    let dt_scale = step * 32.0
+    let wf = std.f32.max(width, 1.0)
+    let hf = std.f32.max(height, 1.0)
+    let step = std.f32.clamp(dt, 0.0, 0.05)
 
-    let u_off: u64 = 0
-    let v_off = n
-    let ut_off = n * 2
-    let vt_off = n * 3
-    let curl_off = n * 4
-    let da_off = n * 6
-    let db_off = n * 7
-    let dt_off = n * 8
-
-    // 1. Vorticity confinement — keeps curling eddies and delicate sumi-e wisps alive
-    for y in 1..(hu - 1) {
-        let row = y * wu
-        for x in 1..(wu - 1) {
-            let idx = row + x
-            let dv_dx = st[v_off + idx + 1] - st[v_off + idx - 1]
-            let du_dy = st[u_off + idx + wu] - st[u_off + idx - wu]
-            st[curl_off + idx] = 0.5 * (dv_dx - du_dy)
-        }
-    }
-
-    let vort_str: f32 = 3.2 * step
-    for y in 2..(hu - 2) {
-        let row = y * wu
-        for x in 2..(wu - 2) {
-            let idx = row + x
-            let abs_r = std.f32.abs(st[curl_off + idx + 1])
-            let abs_l = std.f32.abs(st[curl_off + idx - 1])
-            let abs_d = std.f32.abs(st[curl_off + idx + wu])
-            let abs_u = std.f32.abs(st[curl_off + idx - wu])
-            let gx = (abs_r - abs_l) * 0.5
-            let gy = (abs_d - abs_u) * 0.5
-            let len = std.f32.sqrt(gx * gx + gy * gy) + 0.0001
-            let nx = gx / len
-            let ny = gy / len
-            let c = st[curl_off + idx]
-            st[u_off + idx] = std.f32.clamp(st[u_off + idx] + ny * c * vort_str, -42.0, 42.0)
-            st[v_off + idx] = std.f32.clamp(st[v_off + idx] - nx * c * vort_str, -42.0, 42.0)
-        }
-    }
-
-    // 2. Semi-Lagrangian velocity advection
-    advect_plane(mut st, u_off, ut_off, u_off, v_off, wu, hu, dt_scale, 0.992, -42.0, 42.0)
-    advect_plane(mut st, v_off, vt_off, u_off, v_off, wu, hu, dt_scale, 0.992, -42.0, 42.0)
-    copy_plane(mut st, ut_off, u_off, n)
-    copy_plane(mut st, vt_off, v_off, n)
-    set_bounds_vel(mut st, u_off, v_off, wu, hu)
-
-    // 3. Incompressible projection (divergence-free flow)
-    project(mut st, wu, hu, n)
-
-    // 4. Advect primary (sumi-e) and secondary (indigo/ice) ink dye planes
-    advect_plane(mut st, da_off, dt_off, u_off, v_off, wu, hu, dt_scale, 0.9945, 0.0, 4.0)
-    copy_plane(mut st, dt_off, da_off, n)
-    advect_plane(mut st, db_off, dt_off, u_off, v_off, wu, hu, dt_scale, 0.9945, 0.0, 4.0)
-    copy_plane(mut st, dt_off, db_off, n)
-
-    set_bounds_scalar(mut st, da_off, wu, hu)
-    set_bounds_scalar(mut st, db_off, wu, hu)
-
-    n.to_u32()
-}
-
-@export("wl_render")
-pub fn wl_render(st: [f32], mut rgba: [u8], w: u32, h: u32, is_light: u32) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    let n = wu * hu
-    if wu < 2 || hu < 2 || st.len() < n * 9 || rgba.len() < n * 4 {
-        return 0
-    }
-
-    let da_off = n * 6
-    let db_off = n * 7
-    let light_mode = is_light != 0
-
-    for y in 0..hu {
-        let row = y * wu
-        for x in 0..wu {
-            let idx = row + x
-            let a = std.f32.clamp(st[da_off + idx], 0.0, 4.0)
-            let b = std.f32.clamp(st[db_off + idx], 0.0, 4.0)
-            let dens = a + b
-            // Smooth monotonic rational absorption curve (Beer-Lambert feel, fast & safe)
-            let absorb = dens / (0.85 + dens)
-            let mix_b = if dens > 0.0001 { b / dens } else { 0.0 }
-
-            let out_r: f32 = 0.0
-            let out_g: f32 = 0.0
-            let out_b: f32 = 0.0
-
-            if light_mode {
-                // Warm washi paper (#efe8db) absorbing velvety sumi-e charcoal & mineral indigo
-                let paper_r: f32 = 0.937
-                let paper_g: f32 = 0.910
-                let paper_b: f32 = 0.859
-
-                // Soft tint shifts from warm charcoal ink (a) to deep mineral indigo (b)
-                let ink_r = 0.085 + mix_b * 0.015
-                let ink_g = 0.115 + mix_b * 0.155
-                let ink_b = 0.165 + mix_b * 0.365
-
-                // Delicate feathery watercolor edge on low densities
-                let wash = std.f32.clamp(absorb * 1.18, 0.0, 1.0)
-                let edge_tint = (1.0 - wash) * wash * 1.15
-                out_r = paper_r + (ink_r - paper_r) * wash - edge_tint * 0.04
-                out_g = paper_g + (ink_g - paper_g) * wash - edge_tint * 0.02
-                out_b = paper_b + (ink_b - paper_b) * wash + edge_tint * 0.03
+    // Advance active click ripple rings
+    for i in 0..PULSE_COUNT {
+        let b = i * 4
+        if pulses[b + 3] > 0.001 {
+            let age = pulses[b + 2] + step
+            if age > 3.4 {
+                pulses[b + 2] = 0.0
+                pulses[b + 3] = 0.0
             } else {
-                // Luminous cobalt & ice-silver sumi-e ink swirling inside obsidian water (#0c121e)
-                let void_r: f32 = 0.047
-                let void_g: f32 = 0.071
-                let void_b: f32 = 0.118
+                pulses[b + 2] = age
+            }
+        }
+    }
 
-                let wisp = absorb
-                let fold = wisp * wisp
+    let p0 = pulses[16]
+    let p1 = pulses[17]
+    let p2 = pulses[18]
+    let p3 = pulses[19]
 
-                // Primary ink (a): deep slate-cobalt -> bright azure; Accent (b): luminous ice-cyan
-                let col_r = 0.10 + mix_b * 0.28 + fold * 0.36
-                let col_g = 0.28 + mix_b * 0.42 + fold * 0.42
-                let col_b = 0.56 + mix_b * 0.40 + fold * 0.38
+    let pointer_on = pactive > 0.5
+    let pnx = if pointer_on { std.f32.clamp((px / wf) * 2.0 - 1.0, -1.0, 1.0) } else { 0.0 }
+    let pny = if pointer_on { std.f32.clamp((py / hf) * 2.0 - 1.0, -1.0, 1.0) } else { 0.0 }
 
-                out_r = void_r + (col_r - void_r) * wisp
-                out_g = void_g + (col_g - void_g) * wisp
-                out_b = void_b + (col_b - void_b) * wisp
+    // Subtle interactive 3D camera yaw/pitch parallax
+    let yaw = pnx * 0.062
+    let pitch = 0.22 + pny * 0.055
+    let cy = std.f32.cos(yaw)
+    let sy = std.f32.sin(yaw)
+    let cp = std.f32.cos(pitch)
+    let sp = std.f32.sin(pitch)
+
+    let cam_dist: f32 = 2.65
+    let fov_x = wf * 0.57
+    let fov_y = hf * 2.95
+    let center_x = wf * 0.5
+    let horizon_y = hf * 0.19
+
+    let inv_c = 1.0 / (cols - 1).to_f32()
+    let inv_r = 1.0 / (rows - 1).to_f32()
+
+    // Output ordered back-to-front: ry = 0 is farthest horizon, ry = rows - 1 is foreground
+    for ry in 0..ru {
+        let depth = ry.to_f32() * inv_r
+        let uz = depth * 2.0 - 1.0 // -1 (far) .. +1 (near)
+        let z_world = (1.0 - depth) * 2.15 - 0.55
+        let row_off = ry * cu
+
+        for rx in 0..cu {
+            let ux = rx.to_f32() * inv_c * 2.0 - 1.0 // -1 (left) .. +1 (right)
+            let x_world = ux * 1.85
+
+            // Smooth multi-directional rolling terrain waves (elevated slightly near center)
+            let w1 = std.f32.sin(ux * 3.8 + time * 1.05 + p0) * std.f32.cos(uz * 3.1 - time * 0.72 + p1)
+            let w2 = std.f32.sin((ux * 2.7 - uz * 3.4) * 1.4 + time * 0.88 + p2) * 0.52
+            let w3 = std.f32.cos(ux * 6.2 + uz * 4.8 - time * 1.24 + p3) * 0.22
+            let ridge_env = 0.45 + 0.55 * (1.0 - std.f32.min(1.0, ux * ux * 0.65))
+            let elev = (w1 * 0.52 + w2 * 0.42 + w3 * 0.30) * ridge_env
+
+            // Gentle pointer lift mound
+            if pointer_on {
+                let dpx = ux - pnx
+                let dpz = uz - pny
+                let dp2 = dpx * dpx + dpz * dpz
+                if dp2 < 0.85 {
+                    elev = elev + 0.52 / (1.0 + dp2 * 10.0)
+                }
             }
 
-            let out_idx = idx * 4
-            rgba[out_idx] = to_byte(out_r)
-            rgba[out_idx + 1] = to_byte(out_g)
-            rgba[out_idx + 2] = to_byte(out_b)
-            rgba[out_idx + 3] = 255
+            // Expanding damped concentric 3D wave rings from click pulses
+            for i in 0..PULSE_COUNT {
+                let b = i * 4
+                let amp = pulses[b + 3]
+                if amp > 0.001 {
+                    let age = pulses[b + 2]
+                    let dx = ux - pulses[b]
+                    let dz = uz - pulses[b + 1]
+                    let dist = std.f32.sqrt(dx * dx + dz * dz + 0.0001)
+                    let radius = age * 0.78
+                    let delta = dist - radius
+                    let env = 1.0 / (1.0 + delta * delta * 24.0)
+                    let fade = std.f32.max(0.0, 1.0 - age / 3.4)
+                    elev = elev + std.f32.sin(delta * 20.0) * env * fade * fade * amp * 0.62
+                }
+            }
+
+            let y_world = elev * 0.44 - 0.06
+
+            // Camera rotation (yaw around Y, then pitch around X)
+            let x1 = x_world * cy - z_world * sy
+            let z1 = x_world * sy + z_world * cy
+            let y2 = y_world * cp - z1 * sp
+            let z2 = y_world * sp + z1 * cp + cam_dist
+
+            let inv_z = 1.0 / std.f32.max(z2, 0.35)
+            let sx = center_x + x1 * inv_z * fov_x
+            let sy_p = horizon_y - y2 * inv_z * fov_y + depth * hf * 0.62
+
+            let out_i = (row_off + rx) * 4
+            out[out_i] = sx
+            out[out_i + 1] = sy_p
+            out[out_i + 2] = depth
+            out[out_i + 3] = std.f32.clamp(elev, -1.0, 1.0)
         }
     }
 
-    n.to_u32()
+    count.to_u32()
 }
 
-test "state length allocates 9 planes" {
-    assert wl_state_len(64, 32) == 64 * 32 * 9
+test "init clears pulses and seeds phase offsets" {
+    let pulses = Vec.filled<f32>(20, 1.0)
+    assert wl_init(mut pulses, 42) == 4
+    assert pulses[3] == 0.0
+    assert pulses[16] >= 0.0 && pulses[16] <= std.f32.TAU
 }
 
-test "init splat and 10 fluid steps stay finite and bounded" {
-    let w: u32 = 36
-    let h: u32 = 16
-    let n = (w * h).to_u64()
-    let st = Vec.filled<f32>(n * 9, 0.0)
+test "project outputs finite back-to-front terrain vertices with wave relief" {
+    let pulses = Vec.filled<f32>(20, 0.0)
+    let cols: u32 = 24
+    let rows: u32 = 12
+    let n = (cols * rows).to_u64()
+    let out = Vec.filled<f32>(n * 4, 0.0)
 
-    assert wl_init(mut st, w, h, 42) == 1
-    assert wl_splat(mut st, w, h, 18.0, 8.0, 15.0, -10.0, 5.0, 1.5, 0.8) > 0
+    assert wl_init(mut pulses, 7) == 4
+    assert wl_pulse(mut pulses, 0.0, 0.1, 0.9) == 1
+    assert wl_project(mut pulses, mut out, cols, rows, 680.0, 270.0, 0.016, 1.2, 340.0, 135.0, 1.0) == (cols * rows)
 
-    for f in 0..10 {
-        assert wl_step(mut st, w, h, 0.016, f.to_f32() * 0.016) == (w * h)
-    }
-
-    let dye_sum: f32 = 0.0
-    for i in 0..(n * 9) {
-        assert std.f32.is_finite(st[i])
-        assert st[i] >= -42.5 && st[i] <= 42.5
-    }
+    let min_y: f32 = 10000.0
+    let max_y: f32 = -10000.0
     for i in 0..n {
-        dye_sum = dye_sum + st[n * 6 + i] + st[n * 7 + i]
+        let b = i * 4
+        assert std.f32.is_finite(out[b])
+        assert std.f32.is_finite(out[b + 1])
+        assert out[b + 2] >= 0.0 && out[b + 2] <= 1.0
+        assert out[b + 3] >= -1.0 && out[b + 3] <= 1.0
+        if out[b + 1] < min_y { min_y = out[b + 1] }
+        if out[b + 1] > max_y { max_y = out[b + 1] }
     }
-    assert dye_sum > 1.0
-}
-
-test "render produces varied opaque sumi-e pixels in light and dark modes" {
-    let w: u32 = 36
-    let h: u32 = 16
-    let n = (w * h).to_u64()
-    let st = Vec.filled<f32>(n * 9, 0.0)
-    let rgba = Vec.filled<u8>(n * 4, 0)
-
-    assert wl_init(mut st, w, h, 9) == 1
-    assert wl_step(mut st, w, h, 0.016, 0.0) == (w * h)
-
-    assert wl_render(st, mut rgba, w, h, 0) == (w * h)
-    assert rgba[3] == 255
-    let min_b = rgba[2]
-    let max_b = rgba[2]
-    for i in 0..n {
-        let b = rgba[i * 4 + 2]
-        if b < min_b { min_b = b }
-        if b > max_b { max_b = b }
-    }
-    assert max_b > min_b + 20
-
-    assert wl_render(st, mut rgba, w, h, 1) == (w * h)
-    assert rgba[3] == 255
-    let min_l = rgba[0]
-    let max_l = rgba[0]
-    for i in 0..n {
-        let r = rgba[i * 4]
-        if r < min_l { min_l = r }
-        if r > max_l { max_l = r }
-    }
-    assert max_l > min_l + 20
+    // Back row depth (0) < front row depth (1)
+    assert out[2] < out[(rows - 1).to_u64() * cols.to_u64() * 4 + 2]
+    assert max_y - min_y > 40.0
 }

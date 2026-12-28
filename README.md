@@ -4,7 +4,7 @@ Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featu
 
 ## Visual Lab
 
-The hero visual is an interactive Japanese sumi-e ink simulation powered by an incompressible 2D Stable Fluids solver (with vorticity confinement, semi-Lagrangian advection, and Gauss-Seidel pressure projection) written in pure safe [Blood](https://github.com/anomalyco/blood) (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~16.9 KB raw / ~7.4 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the 9-plane fluid buffer and RGBA output in Wasm linear memory via `blood_alloc` and draws each smoothed frame onto HTML Canvas.
+The hero visual is a minimalist 3D perspective wave ribbon and dot-matrix terrain projected back-to-front by a pure safe [Blood](https://github.com/anomalyco/blood) → WebAssembly engine (`wasm-lab/lib.blood`, compiled to `assets/visual.wasm` — ~9.7 KB raw / ~4.0 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the ripple and vertex buffers in Wasm linear memory via `blood_alloc` and renders occluded Retina vector ribbons with elevation-reactive intersection dots on HTML Canvas.
 
 ### Rebuild `assets/visual.wasm`
 

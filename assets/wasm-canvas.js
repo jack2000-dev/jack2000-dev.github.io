@@ -8,28 +8,19 @@
   var ctx = canvas.getContext('2d');
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var SIM_W = 216;
-  var SIM_H = 90;
-  var CELL_COUNT = SIM_W * SIM_H;
-  var RGBA_LEN = CELL_COUNT * 4;
-
-  var offscreen = document.createElement('canvas');
-  offscreen.width = SIM_W;
-  offscreen.height = SIM_H;
-  var offCtx = offscreen.getContext('2d');
-  var imageData = offCtx.createImageData(SIM_W, SIM_H);
+  var COLS = 44;
+  var ROWS = 22;
+  var VERT_COUNT = COLS * ROWS;
+  var PULSE_LEN = 20;
 
   var exports = null;
-  var stateLen = 0;
-  var statePtr = 0;
-  var rgbaPtr = 0;
+  var pulsesPtr = 0;
+  var outPtr = 0;
 
   var width = 680;
   var height = 270;
   var simTime = 0;
   var seed = 20261228;
-  var nextAmbientAt = 3.2;
-  var ambientIdx = 0;
 
   var running = !reducedMotion;
   var rafId = 0;
@@ -38,7 +29,7 @@
   var fpsFrames = 0;
   var displayFps = 0;
 
-  var lastPointer = null;
+  var pointer = { x: 340, y: 135, active: false };
 
   function isLightTheme() {
     return document.documentElement.getAttribute('data-theme') === 'light';
@@ -61,70 +52,114 @@
     canvas.width = Math.round(nextW * dpr);
     canvas.height = Math.round(nextH * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
 
     width = nextW;
     height = nextH;
 
-    if (exports) render();
+    if (exports) computeAndRender(0);
   }
 
-  function render() {
+  function computeAndRender(dt) {
     if (!exports) return;
-    exports.wl_render(statePtr, stateLen, rgbaPtr, RGBA_LEN, SIM_W, SIM_H, isLightTheme() ? 1 : 0);
-    var src = new Uint8ClampedArray(exports.memory.buffer, rgbaPtr, RGBA_LEN);
-    imageData.data.set(src);
-    offCtx.putImageData(imageData, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(offscreen, 0, 0, width, height);
-  }
-
-  function toGrid(ev) {
-    var rect = canvas.getBoundingClientRect();
-    return {
-      x: ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * SIM_W,
-      y: ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * SIM_H
-    };
-  }
-
-  function dropInkBloom(gx, gy) {
-    if (!exports) return;
-    // Drop a rich sumi-e core plus 4 opposing vortex kicks so it blooms like ink in water
-    exports.wl_splat(statePtr, stateLen, SIM_W, SIM_H, gx, gy, 0, 0, 12, 1.45, 0.95);
-    for (var k = 0; k < 4; k++) {
-      var ang = (k / 4) * Math.PI * 2 + simTime * 0.7;
-      var ox = Math.cos(ang) * 5.0;
-      var oy = Math.sin(ang) * 5.0;
-      var fx = Math.cos(ang) * 20.0 - Math.sin(ang) * 14.0;
-      var fy = Math.sin(ang) * 20.0 + Math.cos(ang) * 14.0;
-      var a = k % 2 === 0 ? 0.95 : 0.25;
-      var b = k % 2 === 0 ? 0.30 : 1.05;
-      exports.wl_splat(statePtr, stateLen, SIM_W, SIM_H, gx + ox, gy + oy, fx, fy, 7.5, a, b);
-    }
-  }
-
-  function injectAmbientPlume() {
-    ambientIdx += 1;
-    var side = ambientIdx % 2 === 0;
-    var gx = side ? SIM_W * 0.16 : SIM_W * 0.84;
-    var gy = SIM_H * (0.28 + 0.44 * (0.5 + 0.5 * Math.sin(ambientIdx * 2.1)));
-    var fx = side ? 26.0 : -26.0;
-    var fy = Math.cos(ambientIdx * 1.7) * 14.0;
-    exports.wl_splat(
-      statePtr,
-      stateLen,
-      SIM_W,
-      SIM_H,
-      gx,
-      gy,
-      fx,
-      fy,
-      11.0,
-      side ? 1.1 : 0.45,
-      side ? 0.4 : 1.15
+    exports.wl_project(
+      pulsesPtr,
+      PULSE_LEN,
+      outPtr,
+      VERT_COUNT * 4,
+      COLS,
+      ROWS,
+      width,
+      height,
+      dt,
+      simTime,
+      pointer.x,
+      pointer.y,
+      pointer.active ? 1.0 : 0.0
     );
+
+    var verts = new Float32Array(exports.memory.buffer, outPtr, VERT_COUNT * 4);
+    var light = isLightTheme();
+    var bgHex = light ? '#ece5d8' : '#0e1420';
+
+    // Clean backdrop with a whisper-soft horizon glow
+    ctx.fillStyle = bgHex;
+    ctx.fillRect(0, 0, width, height);
+
+    var haze = ctx.createRadialGradient(
+      width * 0.5, height * 0.34, 12,
+      width * 0.5, height * 0.34, width * 0.55
+    );
+    if (light) {
+      haze.addColorStop(0, 'rgba(9, 105, 218, 0.075)');
+      haze.addColorStop(1, 'rgba(9, 105, 218, 0)');
+    } else {
+      haze.addColorStop(0, 'rgba(88, 166, 255, 0.14)');
+      haze.addColorStop(1, 'rgba(88, 166, 255, 0)');
+    }
+    ctx.fillStyle = haze;
+    ctx.fillRect(0, 0, width, height);
+
+    // Draw ribbons back-to-front with solid occlusion fills for crisp 3D depth
+    for (var r = 0; r < ROWS; r++) {
+      var rowBase = r * COLS;
+      var depth = verts[rowBase * 4 + 2];
+
+      // 1. Trace smooth quadratic curve across the row
+      ctx.beginPath();
+      var x0 = verts[rowBase * 4];
+      var y0 = verts[rowBase * 4 + 1];
+      ctx.moveTo(x0, y0);
+      for (var c = 1; c < COLS - 1; c++) {
+        var b = (rowBase + c) * 4;
+        var bn = (rowBase + c + 1) * 4;
+        var mx = (verts[b] + verts[bn]) * 0.5;
+        var my = (verts[b + 1] + verts[bn + 1]) * 0.5;
+        ctx.quadraticCurveTo(verts[b], verts[b + 1], mx, my);
+      }
+      var lastB = (rowBase + COLS - 1) * 4;
+      ctx.lineTo(verts[lastB], verts[lastB + 1]);
+
+      // 2. Occlude hidden background waves cleanly below the ridge
+      ctx.save();
+      ctx.lineTo(verts[lastB] + 8, height + 4);
+      ctx.lineTo(x0 - 8, height + 4);
+      ctx.closePath();
+      ctx.fillStyle = bgHex;
+      ctx.fill();
+      ctx.restore();
+
+      // 3. Crisp perspective ribbon line
+      var lineAlpha = 0.14 + depth * 0.62;
+      ctx.strokeStyle = light
+        ? 'rgba(28, 72, 128, ' + (lineAlpha * 0.85).toFixed(3) + ')'
+        : 'rgba(121, 192, 255, ' + lineAlpha.toFixed(3) + ')';
+      ctx.lineWidth = 0.72 + depth * 0.62;
+      ctx.stroke();
+
+      // 4. Crisp dot-matrix intersection nodes brightening on wave crests
+      for (var d = 0; d < COLS; d++) {
+        var db = (rowBase + d) * 4;
+        var vx = verts[db];
+        var vy = verts[db + 1];
+        var elev = verts[db + 3];
+        var crest = Math.max(0, elev);
+        var rad = 0.72 + depth * 0.78 + crest * 0.62;
+        var dotAlpha = Math.min(1, 0.20 + depth * 0.58 + crest * 0.38);
+
+        if (light) {
+          ctx.fillStyle = crest > 0.28
+            ? 'rgba(9, 105, 218, ' + dotAlpha.toFixed(3) + ')'
+            : 'rgba(42, 58, 78, ' + (dotAlpha * 0.78).toFixed(3) + ')';
+        } else {
+          ctx.fillStyle = crest > 0.28
+            ? 'rgba(182, 232, 255, ' + dotAlpha.toFixed(3) + ')'
+            : 'rgba(121, 192, 255, ' + (dotAlpha * 0.76).toFixed(3) + ')';
+        }
+        ctx.beginPath();
+        ctx.arc(vx, vy, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
   }
 
   function frame(ts) {
@@ -133,17 +168,11 @@
       return;
     }
     if (!lastTs) lastTs = ts;
-    var dt = Math.min(0.032, Math.max(0.004, (ts - lastTs) / 1000));
+    var dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
     simTime += dt;
 
-    if (simTime >= nextAmbientAt) {
-      injectAmbientPlume();
-      nextAmbientAt = simTime + 3.4;
-    }
-
-    exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, dt, simTime);
-    render();
+    computeAndRender(dt);
 
     fpsAccum += dt;
     fpsFrames += 1;
@@ -165,58 +194,30 @@
     updateStatus();
   }
 
+  function updatePointer(ev) {
+    var rect = canvas.getBoundingClientRect();
+    pointer.x = ev.clientX - rect.left;
+    pointer.y = ev.clientY - rect.top;
+    pointer.active = true;
+  }
+
   canvas.addEventListener('pointermove', function (ev) {
-    if (!exports) return;
-    var pos = toGrid(ev);
-    if (lastPointer) {
-      var dx = pos.x - lastPointer.x;
-      var dy = pos.y - lastPointer.y;
-      var dist = Math.sqrt(dx * dx + dy * dy);
-      if (dist > 0.25) {
-        var steps = Math.max(1, Math.min(5, Math.ceil(dist / 3.0)));
-        var wave = 0.5 + 0.5 * Math.sin(simTime * 1.4);
-        var amtA = (0.35 + wave * 0.45) / steps;
-        var amtB = (0.35 + (1 - wave) * 0.45) / steps;
-        var fx = Math.max(-34, Math.min(34, dx * 4.8));
-        var fy = Math.max(-34, Math.min(34, dy * 4.8));
-        for (var s = 1; s <= steps; s++) {
-          var t = s / steps;
-          exports.wl_splat(
-            statePtr,
-            stateLen,
-            SIM_W,
-            SIM_H,
-            lastPointer.x + dx * t,
-            lastPointer.y + dy * t,
-            fx,
-            fy,
-            7.2,
-            amtA,
-            amtB
-          );
-        }
-      }
-    }
-    lastPointer = pos;
-    if (!running) {
-      exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.016, simTime);
-      render();
-    }
+    updatePointer(ev);
+    if (!running && exports) computeAndRender(0);
   });
 
   canvas.addEventListener('pointerleave', function () {
-    lastPointer = null;
+    pointer.active = false;
+    if (!running && exports) computeAndRender(0);
   });
 
   canvas.addEventListener('pointerdown', function (ev) {
     if (!exports) return;
-    var pos = toGrid(ev);
-    lastPointer = pos;
-    dropInkBloom(pos.x, pos.y);
-    if (!running) {
-      exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.02, simTime);
-      render();
-    }
+    updatePointer(ev);
+    var ux = (pointer.x / Math.max(width, 1)) * 2 - 1;
+    var uz = (pointer.y / Math.max(height, 1)) * 2 - 1;
+    exports.wl_pulse(pulsesPtr, PULSE_LEN, ux, uz, 1.0);
+    if (!running) computeAndRender(0.08);
   });
 
   toggleBtn.addEventListener('click', function () {
@@ -236,12 +237,8 @@
     if (!exports) return;
     seed = (seed + 104729) >>> 0;
     simTime = 0;
-    nextAmbientAt = 3.2;
-    exports.wl_init(statePtr, stateLen, SIM_W, SIM_H, seed);
-    for (var i = 0; i < 16; i++) {
-      exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.02, i * 0.02);
-    }
-    render();
+    exports.wl_init(pulsesPtr, PULSE_LEN, seed);
+    computeAndRender(0);
   });
 
   document.addEventListener('visibilitychange', function () {
@@ -254,7 +251,7 @@
   });
 
   window.addEventListener('themechange', function () {
-    if (exports) render();
+    if (exports) computeAndRender(0);
   });
 
   var resizeTimer = 0;
@@ -284,16 +281,11 @@
         if (typeof exports.__wasm_call_ctors === 'function') {
           exports.__wasm_call_ctors();
         }
-        stateLen = exports.wl_state_len(SIM_W, SIM_H) >>> 0;
-        statePtr = exports.blood_alloc(stateLen * 4, 16) >>> 0;
-        rgbaPtr = exports.blood_alloc(RGBA_LEN, 16) >>> 0;
-        if (!statePtr || !rgbaPtr) throw new Error('alloc failed');
+        pulsesPtr = exports.blood_alloc(PULSE_LEN * 4, 16) >>> 0;
+        outPtr = exports.blood_alloc(VERT_COUNT * 16, 16) >>> 0;
+        if (!pulsesPtr || !outPtr) throw new Error('alloc failed');
 
-        exports.wl_init(statePtr, stateLen, SIM_W, SIM_H, seed);
-        // Warm initial frames so curling sumi-e ink plumes bloom immediately on load
-        for (var i = 0; i < 18; i++) {
-          exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.02, i * 0.02);
-        }
+        exports.wl_init(pulsesPtr, PULSE_LEN, seed);
         resize();
         updateStatus();
         if (running) startLoop();
