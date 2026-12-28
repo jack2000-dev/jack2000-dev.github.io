@@ -8,8 +8,8 @@
   var ctx = canvas.getContext('2d');
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var SIM_W = 340;
-  var SIM_H = 135;
+  var SIM_W = 850;
+  var SIM_H = 340;
   var CELL_COUNT = SIM_W * SIM_H;
   var RGBA_LEN = CELL_COUNT * 4;
 
