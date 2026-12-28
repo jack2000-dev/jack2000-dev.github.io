@@ -12,7 +12,7 @@
   var SIM_H = 92;
   var CELL_COUNT = SIM_W * SIM_H;
   var RGBA_LEN = CELL_COUNT * 4;
-  var DAMPING = 0.976;
+  var BLOB_COUNT = 16;
 
   var offscreen = document.createElement('canvas');
   offscreen.width = SIM_W;
@@ -21,16 +21,15 @@
   var imageData = offCtx.createImageData(SIM_W, SIM_H);
 
   var exports = null;
-  var prevPtr = 0;
-  var currPtr = 0;
-  var nextPtr = 0;
+  var stride = 6;
+  var blobLen = BLOB_COUNT * stride;
+  var blobsPtr = 0;
   var rgbaPtr = 0;
 
   var width = 660;
   var height = 270;
   var simTime = 0;
-  var nextDropAt = 2.6;
-  var dropPhase = 0;
+  var seed = 20261228;
 
   var running = !reducedMotion;
   var rafId = 0;
@@ -39,8 +38,7 @@
   var fpsFrames = 0;
   var displayFps = 0;
 
-  var lastPointer = null;
-  var pointerDown = false;
+  var pointer = { x: SIM_W * 0.5, y: SIM_H * 0.5, active: false };
 
   function isLightTheme() {
     return document.documentElement.getAttribute('data-theme') === 'light';
@@ -74,7 +72,19 @@
 
   function render() {
     if (!exports) return;
-    exports.wl_render(currPtr, CELL_COUNT, rgbaPtr, RGBA_LEN, SIM_W, SIM_H, simTime, isLightTheme() ? 1 : 0);
+    exports.wl_render(
+      blobsPtr,
+      blobLen,
+      rgbaPtr,
+      RGBA_LEN,
+      SIM_W,
+      SIM_H,
+      simTime,
+      pointer.x,
+      pointer.y,
+      pointer.active ? 1.0 : 0.0,
+      isLightTheme() ? 1 : 0
+    );
     var src = new Uint8ClampedArray(exports.memory.buffer, rgbaPtr, RGBA_LEN);
     imageData.data.set(src);
     offCtx.putImageData(imageData, 0, 0);
@@ -83,28 +93,25 @@
     ctx.drawImage(offscreen, 0, 0, width, height);
   }
 
-  function stepOnce() {
-    exports.wl_step(prevPtr, CELL_COUNT, currPtr, CELL_COUNT, nextPtr, CELL_COUNT, SIM_W, SIM_H, simTime, DAMPING);
-    var tmp = prevPtr;
-    prevPtr = currPtr;
-    currPtr = nextPtr;
-    nextPtr = tmp;
+  function stepOnce(dt) {
+    exports.wl_step(
+      blobsPtr,
+      blobLen,
+      SIM_W,
+      SIM_H,
+      dt,
+      simTime,
+      pointer.x,
+      pointer.y,
+      pointer.active ? 1.0 : 0.0
+    );
   }
 
-  function disturbAt(clientX, clientY, radius, strength) {
-    if (!exports) return;
+  function updatePointer(ev) {
     var rect = canvas.getBoundingClientRect();
-    var gx = ((clientX - rect.left) / Math.max(rect.width, 1)) * (SIM_W - 1);
-    var gy = ((clientY - rect.top) / Math.max(rect.height, 1)) * (SIM_H - 1);
-    exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, gx, gy, radius, strength);
-    return { x: gx, y: gy };
-  }
-
-  function dropAmbientRipple() {
-    dropPhase += 1.91;
-    var gx = SIM_W * (0.2 + 0.6 * (0.5 + 0.5 * Math.sin(dropPhase * 1.13)));
-    var gy = SIM_H * (0.22 + 0.56 * (0.5 + 0.5 * Math.cos(dropPhase * 0.87)));
-    exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, gx, gy, 6.5, -0.55);
+    pointer.x = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * SIM_W;
+    pointer.y = ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * SIM_H;
+    pointer.active = true;
   }
 
   function frame(ts) {
@@ -117,12 +124,7 @@
     lastTs = ts;
     simTime += dt;
 
-    if (simTime >= nextDropAt) {
-      dropAmbientRipple();
-      nextDropAt = simTime + 3.4 + (Math.sin(dropPhase * 2.3) + 1) * 1.1;
-    }
-
-    stepOnce();
+    stepOnce(dt);
     render();
 
     fpsAccum += dt;
@@ -146,44 +148,21 @@
   }
 
   canvas.addEventListener('pointermove', function (ev) {
-    if (!exports) return;
-    var rect = canvas.getBoundingClientRect();
-    var gx = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * (SIM_W - 1);
-    var gy = ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * (SIM_H - 1);
-    var strength = pointerDown ? -0.95 : -0.46;
-    var radius = pointerDown ? 7.0 : 5.2;
-
-    if (lastPointer) {
-      var dx = gx - lastPointer.x;
-      var dy = gy - lastPointer.y;
-      var dist = Math.sqrt(dx * dx + dy * dy);
-      var steps = Math.max(1, Math.min(6, Math.ceil(dist / 3.5)));
-      for (var s = 1; s <= steps; s++) {
-        var t = s / steps;
-        exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, lastPointer.x + dx * t, lastPointer.y + dy * t, radius, strength * 0.72);
-      }
-    } else {
-      exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, gx, gy, radius, strength);
-    }
-    lastPointer = { x: gx, y: gy };
-    if (!running) render();
+    updatePointer(ev);
+    if (!running && exports) render();
   });
 
   canvas.addEventListener('pointerleave', function () {
-    lastPointer = null;
-    pointerDown = false;
-  });
-
-  canvas.addEventListener('pointerup', function () {
-    pointerDown = false;
+    pointer.active = false;
+    if (!running && exports) render();
   });
 
   canvas.addEventListener('pointerdown', function (ev) {
     if (!exports) return;
-    pointerDown = true;
-    lastPointer = disturbAt(ev.clientX, ev.clientY, 9.5, -1.65) || null;
+    updatePointer(ev);
+    exports.wl_pulse(blobsPtr, blobLen, pointer.x, pointer.y, 44.0);
     if (!running) {
-      stepOnce();
+      stepOnce(0.032);
       render();
     }
   });
@@ -203,10 +182,13 @@
 
   resetBtn.addEventListener('click', function () {
     if (!exports) return;
+    seed = (seed + 104729) >>> 0;
     simTime = 0;
-    nextDropAt = 2.6;
-    exports.wl_init(prevPtr, CELL_COUNT, currPtr, CELL_COUNT, SIM_W, SIM_H);
-    for (var i = 0; i < 6; i++) stepOnce();
+    exports.wl_init(blobsPtr, blobLen, SIM_W, SIM_H, seed);
+    for (var i = 0; i < 8; i++) {
+      simTime += 0.025;
+      stepOnce(0.025);
+    }
     render();
   });
 
@@ -250,17 +232,20 @@
         if (typeof exports.__wasm_call_ctors === 'function') {
           exports.__wasm_call_ctors();
         }
-        prevPtr = exports.blood_alloc(CELL_COUNT * 4, 16) >>> 0;
-        currPtr = exports.blood_alloc(CELL_COUNT * 4, 16) >>> 0;
-        nextPtr = exports.blood_alloc(CELL_COUNT * 4, 16) >>> 0;
+        stride = exports.wl_blob_stride() >>> 0;
+        blobLen = BLOB_COUNT * stride;
+        blobsPtr = exports.blood_alloc(blobLen * 4, 16) >>> 0;
         rgbaPtr = exports.blood_alloc(RGBA_LEN, 16) >>> 0;
-        if (!prevPtr || !currPtr || !nextPtr || !rgbaPtr) {
+        if (!blobsPtr || !rgbaPtr) {
           throw new Error('alloc failed');
         }
 
-        exports.wl_init(prevPtr, CELL_COUNT, currPtr, CELL_COUNT, SIM_W, SIM_H);
-        // Warm several steps so ripples already fan softly on first paint.
-        for (var i = 0; i < 8; i++) stepOnce();
+        exports.wl_init(blobsPtr, blobLen, SIM_W, SIM_H, seed);
+        // Warm initial frames so slime bridges already form organically on first paint.
+        for (var i = 0; i < 12; i++) {
+          simTime += 0.025;
+          stepOnce(0.025);
+        }
         resize();
         updateStatus();
         if (running) startLoop();

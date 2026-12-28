@@ -10,7 +10,7 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/opt/lld/bin:$PATH"
 cd "$SCRIPT_DIR"
 
 blood check
-blood build wasm_lab --target wasm32-unknown-unknown --emit cdylib --opt z -o "$OUT"
+blood build wasm_lab --target wasm32-unknown-unknown --emit cdylib --opt 2 -o "$OUT"
 
 RAW_BYTES=$(wc -c < "$OUT" | tr -d ' ')
 GZ_BYTES=$(gzip -c "$OUT" | wc -c | tr -d ' ')

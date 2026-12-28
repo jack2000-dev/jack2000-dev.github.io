@@ -1,7 +1,26 @@
 namespace wasm_lab
 
-// 2D damped wave heightfield blended with slow domain-warped liquid swells.
-// Pure safe Blood — callers own prev/curr/next f32 buffers and the rgba u8 output buffer.
+// Viscous alien slime / sci-fi lava metaball simulation.
+// Blob layout in flat f32 buffer: [x, y, vx, vy, radius, phase].
+const STRIDE: u64 = 6
+
+@export("wl_blob_stride")
+pub fn wl_blob_stride() -> u32 {
+    STRIDE.to_u32()
+}
+
+@overflow(wrap)
+priv fn next_rand(state: u32) -> u32 {
+    let x = if state == 0 { 0x9e3779b9 } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    x
+}
+
+priv fn rand_unit(state: u32) -> f32 {
+    (state & 0x00ffffff).to_f32() / 16777216.0
+}
 
 priv fn to_byte(v: f32) -> u8 {
     let clamped = std.f32.clamp(v, 0.0, 1.0)
@@ -14,286 +33,358 @@ priv fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-priv fn ambient_height(nx: f32, ny: f32, time: f32) -> f32 {
-    // Domain-warped trigonometric swells give continuous organic fluid motion.
-    let warp_x = nx + 0.095 * std.f32.sin(ny * 5.2 + time * 0.42) + 0.045 * std.f32.cos((nx - ny) * 6.5 - time * 0.31)
-    let warp_y = ny + 0.085 * std.f32.cos(nx * 4.6 - time * 0.37) + 0.040 * std.f32.sin((nx + ny) * 7.2 + time * 0.27)
-
-    let s1 = std.f32.sin(warp_x * 6.8 + warp_y * 2.9 + time * 0.62)
-    let s2 = std.f32.cos(warp_x * 3.4 - warp_y * 8.1 - time * 0.51)
-    let s3 = std.f32.sin((warp_x * 9.5 + warp_y * 9.0) * 0.85 + time * 0.78)
-    let s4 = std.f32.cos(warp_x * 13.0 - warp_y * 6.2 + time * 0.94)
-
-    s1 * 0.22 + s2 * 0.18 + s3 * 0.11 + s4 * 0.055
-}
-
 @export("wl_init")
-pub fn wl_init(mut prev: [f32], mut curr: [f32], w: u32, h: u32) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    let total = wu * hu
-    let n = if prev.len() < total { prev.len() } else { total }
-    let m = if curr.len() < n { curr.len() } else { n }
+pub fn wl_init(mut blobs: [f32], width: f32, height: f32, seed: u32) -> u32 {
+    let count = blobs.len() / STRIDE
+    let w = std.f32.max(width, 20.0)
+    let h = std.f32.max(height, 20.0)
+    let min_dim = std.f32.min(w, h)
+    let rng = if seed == 0 { 2463534242 } else { seed }
 
-    let cx = w.to_f32() * 0.52
-    let cy = h.to_f32() * 0.48
-    let inv_r2 = 1.0 / std.f32.max((w.to_f32() * 0.09) * (w.to_f32() * 0.09), 1.0)
+    for i in 0..count {
+        let base = i * STRIDE
+        rng = next_rand(rng)
+        let fx = rand_unit(rng)
+        rng = next_rand(rng)
+        let fy = rand_unit(rng)
+        rng = next_rand(rng)
+        let fr = rand_unit(rng)
+        rng = next_rand(rng)
+        let angle = rand_unit(rng) * std.f32.TAU
+        rng = next_rand(rng)
+        let speed = 5.0 + rand_unit(rng) * 9.0
+        rng = next_rand(rng)
+        let phase = rand_unit(rng) * std.f32.TAU
 
-    for y in 0..hu {
-        let row = y * wu
-        let dy = y.to_f32() - cy
-        for x in 0..wu {
-            let idx = row + x
-            if idx < m {
-                prev[idx] = 0.0
-                let dx = x.to_f32() - cx
-                let r2 = dx * dx + dy * dy
-                // Seed a soft off-center ring so the opening frame immediately reads as liquid.
-                let ring = std.f32.cos(std.f32.sqrt(r2) * 0.34) * (1.0 / (1.0 + r2 * inv_r2 * 0.65))
-                curr[idx] = std.f32.clamp(ring * 0.35, -3.0, 3.0)
-            }
+        // Mix large slow lava masses, medium merging blobs, and tiny satellite droplets.
+        let radius = if i < 4 {
+            min_dim * (0.112 + fr * 0.036)
+        } else if i < 11 {
+            min_dim * (0.074 + fr * 0.030)
+        } else {
+            min_dim * (0.046 + fr * 0.022)
         }
+
+        // Spread blobs across the frame so multiple distinct masses bridge organically.
+        let x = w * (0.10 + fx * 0.80)
+        let y = h * (0.16 + fy * 0.68)
+
+        blobs[base] = x
+        blobs[base + 1] = y
+        blobs[base + 2] = std.f32.cos(angle) * speed
+        blobs[base + 3] = std.f32.sin(angle) * speed * 0.7
+        blobs[base + 4] = radius
+        blobs[base + 5] = phase
     }
 
-    m.to_u32()
-}
-
-@export("wl_disturb")
-pub fn wl_disturb(
-    mut curr: [f32],
-    w: u32,
-    h: u32,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    strength: f32,
-) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    if wu < 3 || hu < 3 {
-        return 0
-    }
-    let total = wu * hu
-    if curr.len() < total {
-        return 0
-    }
-
-    let r = std.f32.max(radius, 1.0)
-    let r2 = r * r
-    let wf = w.to_f32()
-    let hf = h.to_f32()
-
-    let x0_f = std.f32.clamp(std.f32.floor(cx - r), 1.0, wf - 2.0)
-    let x1_f = std.f32.clamp(std.f32.ceil(cx + r), 1.0, wf - 2.0)
-    let y0_f = std.f32.clamp(std.f32.floor(cy - r), 1.0, hf - 2.0)
-    let y1_f = std.f32.clamp(std.f32.ceil(cy + r), 1.0, hf - 2.0)
-
-    let x0 = x0_f.to_u64()
-    let x1 = x1_f.to_u64()
-    let y0 = y0_f.to_u64()
-    let y1 = y1_f.to_u64()
-
-    let touched: u32 = 0
-    for y in y0..=y1 {
-        let row = y * wu
-        let dy = y.to_f32() - cy
-        let dy2 = dy * dy
-        for x in x0..=x1 {
-            let dx = x.to_f32() - cx
-            let d2 = dx * dx + dy2
-            if d2 < r2 {
-                // Smooth cosine-bell displacement avoids harsh ringing artifacts.
-                let t = 1.0 - d2 / r2
-                let falloff = t * t
-                let idx = row + x
-                curr[idx] = std.f32.clamp(curr[idx] + strength * falloff, -3.0, 3.0)
-                touched += 1
-            }
-        }
-    }
-
-    touched
+    count.to_u32()
 }
 
 @export("wl_step")
 pub fn wl_step(
-    prev: [f32],
-    curr: [f32],
-    mut next: [f32],
-    w: u32,
-    h: u32,
-    _time: f32,
-    damping: f32,
+    mut blobs: [f32],
+    width: f32,
+    height: f32,
+    dt: f32,
+    time: f32,
+    px: f32,
+    py: f32,
+    pactive: f32,
 ) -> u32 {
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    if wu < 3 || hu < 3 {
-        return 0
+    let count = blobs.len() / STRIDE
+    let w = std.f32.max(width, 20.0)
+    let h = std.f32.max(height, 20.0)
+    let step = std.f32.clamp(dt, 0.001, 0.05)
+    let damping = std.f32.clamp(1.0 - step * 1.35, 0.6, 0.992)
+    let pointer_on = pactive > 0.5
+    let pull_r = std.f32.max(std.f32.min(w, h) * 0.95, 50.0)
+    let pull_r2 = pull_r * pull_r
+
+    for i in 0..count {
+        let bi = i * STRIDE
+        let xi = blobs[bi]
+        let yi = blobs[bi + 1]
+        let vx = blobs[bi + 2]
+        let vy = blobs[bi + 3]
+        let ri = blobs[bi + 4]
+        let ph = blobs[bi + 5]
+
+        // Lava-lamp thermal convection: warm rising currents + gentle lateral wander.
+        let buoy = std.f32.sin(time * 0.62 + ph) * 18.0
+        let sway = std.f32.cos(time * 0.46 + ph * 1.37 + yi * 0.05) * 24.0
+        let cx_pull = (w * 0.5 - xi) * 0.04
+        let cy_pull = (h * 0.5 - yi) * 0.07
+
+        let fx = sway + cx_pull
+        let fy = buoy + cy_pull
+
+        // Balanced pairwise spacing keeps distinct blobs that stretch sticky bridges.
+        for j in 0..count {
+            if j != i {
+                let bj = j * STRIDE
+                let dx = blobs[bj] - xi
+                let dy = blobs[bj + 1] - yi
+                let d2 = dx * dx + dy * dy + 0.5
+                let dist = std.f32.sqrt(d2)
+                let pair_r = ri + blobs[bj + 4]
+                let min_d = pair_r * 1.45
+                let max_d = pair_r * 2.55
+                if dist < min_d {
+                    let push = (min_d - dist) * 4.2 / dist
+                    fx = fx - dx * push
+                    fy = fy - dy * push
+                } else if dist < max_d {
+                    let t = (dist - min_d) / std.f32.max(max_d - min_d, 1.0)
+                    let stick = std.f32.sin(t * std.f32.PI) * 5.2 / dist
+                    fx = fx + dx * stick
+                    fy = fy + dy * stick
+                }
+            }
+        }
+
+        // Interactive cursor gravity draws viscous slime tendrils toward the pointer.
+        if pointer_on {
+            let dx = px - xi
+            let dy = py - yi
+            let d2 = dx * dx + dy * dy
+            if d2 > 9.0 && d2 < pull_r2 {
+                let dist = std.f32.sqrt(d2)
+                let falloff = 1.0 - dist / pull_r
+                let inv = 1.0 / dist
+                let ux = dx * inv
+                let uy = dy * inv
+                let mag = falloff * falloff * 115.0
+                let orbit = falloff * 24.0
+                fx = fx + ux * mag - uy * orbit
+                fy = fy + uy * mag + ux * orbit
+            }
+        }
+
+        vx = (vx + fx * step) * damping
+        vy = (vy + fy * step) * damping
+
+        let speed2 = vx * vx + vy * vy
+        let max_speed = 54.0
+        if speed2 > max_speed * max_speed {
+            let scale = max_speed / std.f32.sqrt(speed2)
+            vx = vx * scale
+            vy = vy * scale
+        }
+
+        let nx = xi + vx * step
+        let ny = yi + vy * step
+        let mx = ri * 0.72
+        let my = ri * 0.72
+
+        if nx < mx {
+            nx = mx
+            vx = std.f32.abs(vx) * 0.65
+        } else if nx > w - mx {
+            nx = w - mx
+            vx = -std.f32.abs(vx) * 0.65
+        }
+
+        if ny < my {
+            ny = my
+            vy = std.f32.abs(vy) * 0.65
+        } else if ny > h - my {
+            ny = h - my
+            vy = -std.f32.abs(vy) * 0.65
+        }
+
+        blobs[bi] = nx
+        blobs[bi + 1] = ny
+        blobs[bi + 2] = vx
+        blobs[bi + 3] = vy
     }
-    let total = wu * hu
-    if prev.len() < total || curr.len() < total || next.len() < total {
-        return 0
-    }
 
-    let damp = std.f32.clamp(damping, 0.85, 0.996)
-    let edge_damp = damp * 0.92
+    count.to_u32()
+}
 
-    // Absorb energy softly along top and bottom rows.
-    let last_row = (hu - 1) * wu
-    for x in 0..wu {
-        next[x] = curr[x] * edge_damp
-        next[last_row + x] = curr[last_row + x] * edge_damp
-    }
+@export("wl_pulse")
+pub fn wl_pulse(mut blobs: [f32], px: f32, py: f32, strength: f32) -> u32 {
+    let count = blobs.len() / STRIDE
+    let radius: f32 = 95.0
+    let r2 = radius * radius
 
-    for y in 1..(hu - 1) {
-        let row = y * wu
-        // Softly damp left/right walls to prevent harsh reflections.
-        next[row] = curr[row] * edge_damp
-        next[row + wu - 1] = curr[row + wu - 1] * edge_damp
-
-        for x in 1..(wu - 1) {
-            let idx = row + x
-            let neighbors = curr[idx - 1] + curr[idx + 1] + curr[idx - wu] + curr[idx + wu]
-            let val = (neighbors * 0.5 - prev[idx]) * damp
-            next[idx] = std.f32.clamp(val, -3.0, 3.0)
+    for i in 0..count {
+        let bi = i * STRIDE
+        let dx = blobs[bi] - px
+        let dy = blobs[bi + 1] - py
+        let d2 = dx * dx + dy * dy
+        if d2 < r2 {
+            let dist = std.f32.sqrt(std.f32.max(d2, 4.0))
+            let falloff = 1.0 - dist / radius
+            let inv = 1.0 / dist
+            let ux = dx * inv
+            let uy = dy * inv
+            let push = falloff * strength
+            let twist = falloff * strength * 0.35
+            blobs[bi + 2] = blobs[bi + 2] + ux * push - uy * twist
+            blobs[bi + 3] = blobs[bi + 3] + uy * push + ux * twist
         }
     }
 
-    total.to_u32()
+    count.to_u32()
 }
 
 @export("wl_render")
 pub fn wl_render(
-    curr: [f32],
+    blobs: [f32],
     mut rgba: [u8],
     w: u32,
     h: u32,
     time: f32,
+    px: f32,
+    py: f32,
+    pactive: f32,
     is_light: u32,
 ) -> u32 {
     let wu = w.to_u64()
     let hu = h.to_u64()
-    if wu < 3 || hu < 3 {
+    if wu < 2 || hu < 2 {
         return 0
     }
     let total = wu * hu
-    if curr.len() < total || rgba.len() < total * 4 {
+    if rgba.len() < total * 4 {
         return 0
     }
 
-    let inv_w = 1.0 / std.f32.max(w.to_f32() - 1.0, 1.0)
-    let inv_h = 1.0 / std.f32.max(h.to_f32() - 1.0, 1.0)
+    let count = blobs.len() / STRIDE
     let light_mode = is_light != 0
+    let cursor_on = pactive > 0.5
+    let cursor_r2: f32 = 92.0
 
-    // Normalized dual light directions for silky studio-like specular highlights.
-    let l1x: f32 = -0.36
-    let l1y: f32 = -0.52
-    let l1z: f32 = 0.774
-    let l2x: f32 = 0.44
-    let l2y: f32 = 0.28
-    let l2z: f32 = 0.853
-
-    // Half-vectors with view direction (0, 0, 1).
-    let h1_len = std.f32.sqrt(l1x * l1x + l1y * l1y + (l1z + 1.0) * (l1z + 1.0))
-    let h1x = l1x / h1_len
-    let h1y = l1y / h1_len
-    let h1z = (l1z + 1.0) / h1_len
-
-    let h2_len = std.f32.sqrt(l2x * l2x + l2y * l2y + (l2z + 1.0) * (l2z + 1.0))
-    let h2x = l2x / h2_len
-    let h2y = l2y / h2_len
-    let h2z = (l2z + 1.0) / h2_len
-
-    let wave_scale: f32 = 1.15
-    let slope_gain: f32 = 2.65
-    let aspect = w.to_f32() / std.f32.max(h.to_f32(), 1.0)
-    let eps = 0.008
+    // Normalized studio light + half-vector for wet, glossy alien gel highlights.
+    let lx: f32 = -0.38
+    let ly: f32 = -0.56
+    let lz: f32 = 0.736
+    let hl_len = std.f32.sqrt(lx * lx + ly * ly + (lz + 1.0) * (lz + 1.0))
+    let hx = lx / hl_len
+    let hy = ly / hl_len
+    let hz = (lz + 1.0) / hl_len
 
     for y in 0..hu {
+        let yf = y.to_f32()
         let row = y * wu
-        let y_up = if y > 0 { y - 1 } else { 0 }
-        let y_dn = if y + 1 < hu { y + 1 } else { hu - 1 }
-        let row_up = y_up * wu
-        let row_dn = y_dn * wu
-        let ny_coord = y.to_f32() * inv_h
+        let wy_base = std.f32.sin(yf * 0.088 + time * 0.92)
+        let wx_sin = std.f32.cos(yf * 0.068 - time * 0.74)
 
         for x in 0..wu {
-            let idx = row + x
-            let x_lt = if x > 0 { x - 1 } else { 0 }
-            let x_rt = if x + 1 < wu { x + 1 } else { wu - 1 }
-            let nx_coord = x.to_f32() * inv_w
+            let xf = x.to_f32()
 
-            // Combine interactive wave height with flowing ambient swells.
-            let h_c = ambient_height(nx_coord * aspect * 0.65, ny_coord * 0.95, time) + curr[idx] * wave_scale
+            // Subtle domain warp gives living, wobbling alien-gel contours.
+            let wx = xf + wy_base * 2.5 + std.f32.cos((xf + yf) * 0.055 - time * 0.61) * 1.15
+            let wy = yf + std.f32.cos(xf * 0.072 - time * 0.85) * 2.3 + wx_sin * 1.05
 
-            // Analytic-ish central differences for smooth, band-free surface normals.
-            let a_dx = (
-                ambient_height((nx_coord + eps) * aspect * 0.65, ny_coord * 0.95, time)
-                - ambient_height((nx_coord - eps) * aspect * 0.65, ny_coord * 0.95, time)
-            ) * 18.0
-            let a_dy = (
-                ambient_height(nx_coord * aspect * 0.65, (ny_coord + eps) * 0.95, time)
-                - ambient_height(nx_coord * aspect * 0.65, (ny_coord - eps) * 0.95, time)
-            ) * 18.0
+            let field: f32 = 0.0
+            let gx: f32 = 0.0
+            let gy: f32 = 0.0
 
-            let w_dx = (curr[row + x_rt] - curr[row + x_lt]) * slope_gain
-            let w_dy = (curr[row_dn + x] - curr[row_up + x]) * slope_gain
+            for i in 0..count {
+                let bi = i * STRIDE
+                let bx = blobs[bi]
+                let by = blobs[bi + 1]
+                let br = blobs[bi + 4]
+                let dx = wx - bx
+                let dy = wy - by
+                let denom = dx * dx + dy * dy + 6.0
+                let br2 = br * br
+                let contrib = br2 / denom
+                field = field + contrib
+                let grad_s = (-2.0 * contrib) / denom
+                gx = gx + dx * grad_s
+                gy = gy + dy * grad_s
+            }
 
-            let gx = a_dx + w_dx
-            let gy = a_dy + w_dy
-            let n_len = std.f32.sqrt(gx * gx + gy * gy + 1.0)
-            let snx = -gx / n_len
-            let sny = -gy / n_len
+            // Small cursor metaball draws a sticky glowing slime tendril while hovering.
+            if cursor_on {
+                let dx = wx - px
+                let dy = wy - py
+                let denom = dx * dx + dy * dy + 7.5
+                let contrib = cursor_r2 / denom
+                field = field + contrib
+                let grad_s = (-2.0 * contrib) / denom
+                gx = gx + dx * grad_s
+                gy = gy + dy * grad_s
+            }
+
+            // Analytic bulging 3D liquid normal from the metaball gradient.
+            let ng_scale: f32 = 24.0
+            let nx_s = gx * ng_scale
+            let ny_s = gy * ng_scale
+            let n_len = std.f32.sqrt(nx_s * nx_s + ny_s * ny_s + 1.0)
+            let snx = nx_s / n_len
+            let sny = ny_s / n_len
             let snz = 1.0 / n_len
 
-            let diff1 = std.f32.max(snx * l1x + sny * l1y + snz * l1z, 0.0)
-            let diff2 = std.f32.max(snx * l2x + sny * l2y + snz * l2z, 0.0)
-            let ndh1 = std.f32.max(snx * h1x + sny * h1y + snz * h1z, 0.0)
-            let ndh2 = std.f32.max(snx * h2x + sny * h2y + snz * h2z, 0.0)
+            let inside = smoothstep(0.92, 1.15, field)
+            let halo = smoothstep(0.32, 0.96, field)
+            let core = smoothstep(1.22, 3.10, field)
+            let hot_center = smoothstep(2.45, 4.90, field)
 
-            // High-exponent primary glint + broader secondary sheen for liquid gloss.
-            let s1 = ndh1 * ndh1
-            let s2 = s1 * s1
+            // Swirling bioluminescent plasma veins inside the viscous mass.
+            let v1 = std.f32.sin(wx * 0.14 - wy * 0.10 + time * 1.15 + std.f32.cos(wy * 0.15 + time * 0.72) * 2.1)
+            let v2 = std.f32.cos(wx * 0.09 + wy * 0.16 - time * 0.92)
+            let vein = std.f32.clamp(0.5 + 0.36 * v1 + 0.20 * v2, 0.0, 1.0)
+            let vein_glow = vein * vein * inside
+
+            let diff = std.f32.max(snx * lx + sny * ly + snz * lz, 0.0)
+            let ndh = std.f32.max(snx * hx + sny * hy + snz * hz, 0.0)
+            let s2 = ndh * ndh
             let s4 = s2 * s2
-            let spec1 = s4 * s4 * s4
-            let t1 = ndh2 * ndh2
-            let t2 = t1 * t1
-            let spec2 = t2 * t2 * 0.35
+            let s8 = s4 * s4
+            let spec = s8 * s8 * s2
+            let sheen = s4 * 0.20
 
-            // Fresnel rim reflection (stronger on steep wave slopes).
             let one_minus_nv = 1.0 - std.f32.clamp(snz, 0.0, 1.0)
-            let fresnel = one_minus_nv * one_minus_nv * 1.45
-
-            // Subtle caustic shimmer along curved wave crests.
-            let lap = (curr[row + x_lt] + curr[row + x_rt] + curr[row_up + x] + curr[row_dn + x]) * 0.25 - curr[idx]
-            let caustic = smoothstep(-0.08, 0.16, -lap) * 0.16 + smoothstep(0.05, 0.55, h_c) * 0.22
-            let depth = std.f32.clamp(0.5 + h_c * 0.62, 0.0, 1.0)
+            let rim = one_minus_nv * one_minus_nv * inside
+            let meniscus = smoothstep(0.90, 1.04, field) * (1.0 - smoothstep(1.04, 1.24, field))
 
             let out_r: f32 = 0.0
             let out_g: f32 = 0.0
             let out_b: f32 = 0.0
 
             if light_mode {
-                // Warm alabaster/parchment trough -> glassy slate-cerulean -> crisp porcelain highlight.
-                let base_r = 0.87 - depth * 0.26
-                let base_g = 0.85 - depth * 0.13
-                let base_b = 0.81 + depth * 0.07
-                let shade = 0.72 + diff1 * 0.24 + diff2 * 0.10
-                out_r = base_r * shade + fresnel * 0.12 + caustic * 0.18 + spec1 * 0.52 + spec2 * 0.20
-                out_g = base_g * shade + fresnel * 0.18 + caustic * 0.24 + spec1 * 0.56 + spec2 * 0.22
-                out_b = base_b * shade + fresnel * 0.30 + caustic * 0.34 + spec1 * 0.62 + spec2 * 0.26
+                // Lab specimen parchment void with dark indigo-teal glowing alien gel.
+                let bg_r = 0.915 - halo * 0.11
+                let bg_g = 0.892 - halo * 0.07
+                let bg_b = 0.842 - halo * 0.03
+
+                let gel_r = 0.03 + core * 0.03 + vein_glow * 0.09 + hot_center * 0.24
+                let gel_g = 0.14 + core * 0.34 + vein_glow * 0.26 + hot_center * 0.30
+                let gel_b = 0.20 + core * 0.36 + vein_glow * 0.22 + hot_center * 0.22
+                let shade = 0.68 + diff * 0.34
+
+                let body_r = gel_r * shade + rim * 0.08 + meniscus * 0.05 + spec * 0.82 + sheen * 0.14
+                let body_g = gel_g * shade + rim * 0.34 + meniscus * 0.22 + spec * 0.86 + sheen * 0.22
+                let body_b = gel_b * shade + rim * 0.38 + meniscus * 0.26 + spec * 0.90 + sheen * 0.26
+
+                out_r = bg_r * (1.0 - inside) + body_r * inside
+                out_g = bg_g * (1.0 - inside) + body_g * inside
+                out_b = bg_b * (1.0 - inside) + body_b * inside
             } else {
-                // Deep obsidian navy -> liquid steel-azure -> luminous ice-blue crest.
-                let base_r = 0.052 + depth * 0.088
-                let base_g = 0.082 + depth * 0.165
-                let base_b = 0.145 + depth * 0.245
-                let shade = 0.68 + diff1 * 0.34 + diff2 * 0.14
-                out_r = base_r * shade + fresnel * 0.18 + caustic * 0.10 + spec1 * 0.56 + spec2 * 0.14
-                out_g = base_g * shade + fresnel * 0.30 + caustic * 0.22 + spec1 * 0.70 + spec2 * 0.22
-                out_b = base_b * shade + fresnel * 0.44 + caustic * 0.36 + spec1 * 0.88 + spec2 * 0.30
+                // Deep void -> translucent emerald-indigo gel -> glowing acid-jade veins & cyan rim.
+                let aura_sq = halo * halo
+                let bg_r = 0.034 + aura_sq * 0.018
+                let bg_g = 0.050 + aura_sq * 0.115
+                let bg_b = 0.086 + aura_sq * 0.140
+
+                let gel_r = 0.020 + core * 0.035 + vein_glow * 0.085 + hot_center * 0.22
+                let gel_g = 0.095 + core * 0.420 + vein_glow * 0.260 + hot_center * 0.34
+                let gel_b = 0.135 + core * 0.340 + vein_glow * 0.220 + hot_center * 0.30
+                let shade = 0.56 + diff * 0.44
+
+                let body_r = gel_r * shade + rim * 0.06 + meniscus * 0.08 + spec * 0.72 + sheen * 0.10
+                let body_g = gel_g * shade + rim * 0.44 + meniscus * 0.42 + spec * 0.88 + sheen * 0.22
+                let body_b = gel_b * shade + rim * 0.50 + meniscus * 0.36 + spec * 0.94 + sheen * 0.24
+
+                out_r = bg_r * (1.0 - inside) + body_r * inside
+                out_g = bg_g * (1.0 - inside) + body_g * inside
+                out_b = bg_b * (1.0 - inside) + body_b * inside
             }
 
-            let out_idx = idx * 4
+            let out_idx = (row + x) * 4
             rgba[out_idx] = to_byte(out_r)
             rgba[out_idx + 1] = to_byte(out_g)
             rgba[out_idx + 2] = to_byte(out_b)
@@ -304,50 +395,51 @@ pub fn wl_render(
     total.to_u32()
 }
 
-test "init seeds finite heightfield" {
-    let prev = Vec.filled<f32>(32 * 16, 0.0)
-    let curr = Vec.filled<f32>(32 * 16, 0.0)
-    assert wl_init(mut prev, mut curr, 32, 16) == 32 * 16
-    for i in 0..(32 * 16) {
-        assert std.f32.is_finite(prev[i])
-        assert std.f32.is_finite(curr[i])
+test "stride matches blob layout" {
+    assert wl_blob_stride() == 6
+}
+
+test "init seeds finite bounded blobs" {
+    let blobs = Vec.filled<f32>(12 * 6, 0.0)
+    assert wl_init(mut blobs, 220.0, 92.0, 99) == 12
+    for i in 0..12 {
+        let bi = i * 6
+        assert std.f32.is_finite(blobs[bi]) && blobs[bi] > 0.0 && blobs[bi] < 220.0
+        assert std.f32.is_finite(blobs[bi + 1]) && blobs[bi + 1] > 0.0 && blobs[bi + 1] < 92.0
+        assert blobs[bi + 4] > 0.0
     }
 }
 
-test "disturb displaces target center" {
-    let curr = Vec.filled<f32>(32 * 16, 0.0)
-    let touched = wl_disturb(mut curr, 32, 16, 16.0, 8.0, 4.0, -1.2)
-    assert touched > 0
-    assert curr[8 * 32 + 16] < -0.5
-    assert curr[0] == 0.0
-}
-
-test "step propagates waves smoothly without NaN" {
-    let prev = Vec.filled<f32>(32 * 16, 0.0)
-    let curr = Vec.filled<f32>(32 * 16, 0.0)
-    let next = Vec.filled<f32>(32 * 16, 0.0)
-    assert wl_disturb(mut curr, 32, 16, 16.0, 8.0, 3.0, 1.5) > 0
-    assert wl_step(prev, curr, mut next, 32, 16, 0.0, 0.97) == 32 * 16
-    assert next[8 * 32 + 18] != 0.0
-    for i in 0..(32 * 16) {
-        assert std.f32.is_finite(next[i])
-        assert next[i] >= -3.0 && next[i] <= 3.0
+test "step and pulse move blobs without NaN" {
+    let blobs = Vec.filled<f32>(10 * 6, 0.0)
+    assert wl_init(mut blobs, 200.0, 90.0, 17) == 10
+    let x0 = blobs[0]
+    let y0 = blobs[1]
+    assert wl_pulse(mut blobs, x0 + 6.0, y0, 35.0) == 10
+    for f in 0..12 {
+        assert wl_step(mut blobs, 200.0, 90.0, 0.016, f.to_f32() * 0.016, 100.0, 45.0, 1.0) == 10
+    }
+    assert blobs[0] != x0 || blobs[1] != y0
+    for k in 0..(10 * 6) {
+        assert std.f32.is_finite(blobs[k])
     }
 }
 
-test "render outputs varied opaque RGBA in dark and light modes" {
-    let prev = Vec.filled<f32>(24 * 12, 0.0)
-    let curr = Vec.filled<f32>(24 * 12, 0.0)
+test "render produces opaque glowing metaball pixels in both themes" {
+    let blobs = Vec.filled<f32>(6 * 6, 0.0)
     let rgba = Vec.filled<u8>(24 * 12 * 4, 0)
-    assert wl_init(mut prev, mut curr, 24, 12) == 24 * 12
-
-    assert wl_render(curr, mut rgba, 24, 12, 0.4, 0) == 24 * 12
-    let dark_r0 = rgba[0]
-    let dark_mid = rgba[(6 * 24 + 12) * 4 + 2]
-    assert rgba[3] == 255 && rgba[(6 * 24 + 12) * 4 + 3] == 255
-    assert dark_r0 != rgba[(6 * 24 + 12) * 4] || dark_mid != rgba[2]
-
-    assert wl_render(curr, mut rgba, 24, 12, 0.4, 1) == 24 * 12
+    assert wl_init(mut blobs, 24.0, 12.0, 5) == 6
+    assert wl_render(blobs, mut rgba, 24, 12, 0.4, 12.0, 6.0, 1.0, 0) == 24 * 12
     assert rgba[3] == 255
-    assert rgba[0] > dark_r0
+    let min_g = rgba[1]
+    let max_g = rgba[1]
+    for i in 0..(24 * 12) {
+        let g = rgba[i * 4 + 1]
+        if g < min_g { min_g = g }
+        if g > max_g { max_g = g }
+    }
+    assert max_g > min_g
+
+    assert wl_render(blobs, mut rgba, 24, 12, 0.4, 12.0, 6.0, 1.0, 1) == 24 * 12
+    assert rgba[3] == 255
 }

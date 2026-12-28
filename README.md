@@ -2,9 +2,9 @@
 
 Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featuring an interactive liquid surface visual simulated in [Blood](https://github.com/anomalyco/blood) / WebAssembly, portable AI agent skills ([jack2000-dev/skills](https://github.com/jack2000-dev/skills)), and archived reference notes.
 
-## Liquid Surface Lab
+## Visual Lab
 
-The hero liquid surface is a 2D damped wave heightfield blended with domain-warped ambient swells and surface-normal specular/Fresnel shading, written in pure safe Blood (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~9.3 KB raw / ~4.7 KB gzipped). JavaScript (`assets/wasm-canvas.js`) manages the heightfield ping-pong buffers in Wasm linear memory via `blood_alloc` and blits the shaded RGBA frame smoothly onto HTML Canvas.
+The hero visual is a viscous alien slime/lava metaball simulation with domain-warped organic contours, swirling plasma veins, analytic surface normals, and glossy specular shading — written in pure safe [Blood](https://github.com/anomalyco/blood) (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~13.8 KB raw / ~5.6 KB gzipped). JavaScript (`assets/wasm-canvas.js`) manages the blob and RGBA buffers in Wasm linear memory via `blood_alloc` and blits each frame smoothly onto HTML Canvas.
 
 ### Rebuild `assets/visual.wasm`
 
