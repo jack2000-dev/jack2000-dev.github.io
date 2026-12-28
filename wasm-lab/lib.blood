@@ -1,229 +1,353 @@
 namespace wasm_lab
 
-// Particle layout in the flat f32 buffer: [x, y, vx, vy, energy].
-const STRIDE: u64 = 5
+// 2D damped wave heightfield blended with slow domain-warped liquid swells.
+// Pure safe Blood — callers own prev/curr/next f32 buffers and the rgba u8 output buffer.
 
-@export("wl_stride")
-pub fn wl_stride() -> u32 {
-    STRIDE.to_u32()
+priv fn to_byte(v: f32) -> u8 {
+    let clamped = std.f32.clamp(v, 0.0, 1.0)
+    (clamped * 255.0 + 0.5).to_u8()
 }
 
-@overflow(wrap)
-priv fn next_rand(state: u32) -> u32 {
-    let x = if state == 0 { 0x9e3779b9 } else { state }
-    x = x ^ (x << 13)
-    x = x ^ (x >> 17)
-    x = x ^ (x << 5)
-    x
+priv fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = std.f32.max(edge1 - edge0, 0.0001)
+    let t = std.f32.clamp((x - edge0) / denom, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
 }
 
-priv fn rand_unit(state: u32) -> f32 {
-    (state & 0x00ffffff).to_f32() / 16777216.0
-}
+priv fn ambient_height(nx: f32, ny: f32, time: f32) -> f32 {
+    // Domain-warped trigonometric swells give continuous organic fluid motion.
+    let warp_x = nx + 0.095 * std.f32.sin(ny * 5.2 + time * 0.42) + 0.045 * std.f32.cos((nx - ny) * 6.5 - time * 0.31)
+    let warp_y = ny + 0.085 * std.f32.cos(nx * 4.6 - time * 0.37) + 0.040 * std.f32.sin((nx + ny) * 7.2 + time * 0.27)
 
-priv fn wrap_coord(v: f32, max_v: f32) -> f32 {
-    if max_v <= 0.0 {
-        return 0.0
-    }
-    let out = v
-    if out < 0.0 {
-        out = out + max_v
-    }
-    if out >= max_v {
-        out = out - max_v
-    }
-    if out < 0.0 || out >= max_v {
-        return max_v * 0.5
-    }
-    out
+    let s1 = std.f32.sin(warp_x * 6.8 + warp_y * 2.9 + time * 0.62)
+    let s2 = std.f32.cos(warp_x * 3.4 - warp_y * 8.1 - time * 0.51)
+    let s3 = std.f32.sin((warp_x * 9.5 + warp_y * 9.0) * 0.85 + time * 0.78)
+    let s4 = std.f32.cos(warp_x * 13.0 - warp_y * 6.2 + time * 0.94)
+
+    s1 * 0.22 + s2 * 0.18 + s3 * 0.11 + s4 * 0.055
 }
 
 @export("wl_init")
-pub fn wl_init(mut buf: [f32], width: f32, height: f32, seed: u32) -> u32 {
-    let count = buf.len() / STRIDE
-    let w = std.f32.max(width, 1.0)
-    let h = std.f32.max(height, 1.0)
-    let rng = if seed == 0 { 2463534242 } else { seed }
+pub fn wl_init(mut prev: [f32], mut curr: [f32], w: u32, h: u32) -> u32 {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+    let n = if prev.len() < total { prev.len() } else { total }
+    let m = if curr.len() < n { curr.len() } else { n }
 
-    for i in 0..count {
-        let base = i * STRIDE
-        rng = next_rand(rng)
-        let x = rand_unit(rng) * w
-        rng = next_rand(rng)
-        let y = rand_unit(rng) * h
-        rng = next_rand(rng)
-        let angle = rand_unit(rng) * std.f32.TAU
-        rng = next_rand(rng)
-        let speed = 10.0 + rand_unit(rng) * 18.0
-        rng = next_rand(rng)
-        let energy = rand_unit(rng) * 0.4
+    let cx = w.to_f32() * 0.52
+    let cy = h.to_f32() * 0.48
+    let inv_r2 = 1.0 / std.f32.max((w.to_f32() * 0.09) * (w.to_f32() * 0.09), 1.0)
 
-        buf[base] = x
-        buf[base + 1] = y
-        buf[base + 2] = std.f32.cos(angle) * speed
-        buf[base + 3] = std.f32.sin(angle) * speed
-        buf[base + 4] = energy
+    for y in 0..hu {
+        let row = y * wu
+        let dy = y.to_f32() - cy
+        for x in 0..wu {
+            let idx = row + x
+            if idx < m {
+                prev[idx] = 0.0
+                let dx = x.to_f32() - cx
+                let r2 = dx * dx + dy * dy
+                // Seed a soft off-center ring so the opening frame immediately reads as liquid.
+                let ring = std.f32.cos(std.f32.sqrt(r2) * 0.34) * (1.0 / (1.0 + r2 * inv_r2 * 0.65))
+                curr[idx] = std.f32.clamp(ring * 0.35, -3.0, 3.0)
+            }
+        }
     }
 
-    count.to_u32()
+    m.to_u32()
+}
+
+@export("wl_disturb")
+pub fn wl_disturb(
+    mut curr: [f32],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    strength: f32,
+) -> u32 {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu < 3 || hu < 3 {
+        return 0
+    }
+    let total = wu * hu
+    if curr.len() < total {
+        return 0
+    }
+
+    let r = std.f32.max(radius, 1.0)
+    let r2 = r * r
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+
+    let x0_f = std.f32.clamp(std.f32.floor(cx - r), 1.0, wf - 2.0)
+    let x1_f = std.f32.clamp(std.f32.ceil(cx + r), 1.0, wf - 2.0)
+    let y0_f = std.f32.clamp(std.f32.floor(cy - r), 1.0, hf - 2.0)
+    let y1_f = std.f32.clamp(std.f32.ceil(cy + r), 1.0, hf - 2.0)
+
+    let x0 = x0_f.to_u64()
+    let x1 = x1_f.to_u64()
+    let y0 = y0_f.to_u64()
+    let y1 = y1_f.to_u64()
+
+    let touched: u32 = 0
+    for y in y0..=y1 {
+        let row = y * wu
+        let dy = y.to_f32() - cy
+        let dy2 = dy * dy
+        for x in x0..=x1 {
+            let dx = x.to_f32() - cx
+            let d2 = dx * dx + dy2
+            if d2 < r2 {
+                // Smooth cosine-bell displacement avoids harsh ringing artifacts.
+                let t = 1.0 - d2 / r2
+                let falloff = t * t
+                let idx = row + x
+                curr[idx] = std.f32.clamp(curr[idx] + strength * falloff, -3.0, 3.0)
+                touched += 1
+            }
+        }
+    }
+
+    touched
 }
 
 @export("wl_step")
 pub fn wl_step(
-    mut buf: [f32],
-    width: f32,
-    height: f32,
-    dt: f32,
-    time: f32,
-    px: f32,
-    py: f32,
-    pactive: f32,
+    prev: [f32],
+    curr: [f32],
+    mut next: [f32],
+    w: u32,
+    h: u32,
+    _time: f32,
+    damping: f32,
 ) -> u32 {
-    let count = buf.len() / STRIDE
-    let w = std.f32.max(width, 1.0)
-    let h = std.f32.max(height, 1.0)
-    let step = std.f32.clamp(dt, 0.001, 0.05)
-    let damping = std.f32.clamp(1.0 - step * 1.45, 0.5, 0.995)
-    let pointer_on = pactive > 0.5
-    let influence_r = 175.0
-    let influence_r2 = influence_r * influence_r
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu < 3 || hu < 3 {
+        return 0
+    }
+    let total = wu * hu
+    if prev.len() < total || curr.len() < total || next.len() < total {
+        return 0
+    }
 
-    for i in 0..count {
-        let base = i * STRIDE
-        let x = buf[base]
-        let y = buf[base + 1]
-        let vx = buf[base + 2]
-        let vy = buf[base + 3]
-        let energy = buf[base + 4]
+    let damp = std.f32.clamp(damping, 0.85, 0.996)
+    let edge_damp = damp * 0.92
 
-        // Normalized coordinates produce a smooth, scale-invariant curl-like flow.
-        let nx = x / w
-        let ny = y / h
-        let wave_a = std.f32.sin(ny * 5.2 + time * 0.34)
-        let wave_b = std.f32.cos(nx * 4.7 - time * 0.27)
-        let wave_c = std.f32.sin((nx + ny) * 3.8 + time * 0.19)
-        let angle = (wave_a + wave_b) * 1.95 + wave_c * 1.15
+    // Absorb energy softly along top and bottom rows.
+    let last_row = (hu - 1) * wu
+    for x in 0..wu {
+        next[x] = curr[x] * edge_damp
+        next[last_row + x] = curr[last_row + x] * edge_damp
+    }
 
-        let fx = std.f32.cos(angle) * 52.0
-        let fy = std.f32.sin(angle) * 52.0
-        let boost = 0.0
+    for y in 1..(hu - 1) {
+        let row = y * wu
+        // Softly damp left/right walls to prevent harsh reflections.
+        next[row] = curr[row] * edge_damp
+        next[row + wu - 1] = curr[row + wu - 1] * edge_damp
 
-        if pointer_on {
-            let dx = px - x
-            let dy = py - y
-            let d2 = dx * dx + dy * dy
-            if d2 > 4.0 && d2 < influence_r2 {
-                let dist = std.f32.sqrt(d2)
-                let falloff = 1.0 - dist / influence_r
-                let inv = 1.0 / dist
-                let ux = dx * inv
-                let uy = dy * inv
-                // Gentle radial pull combined with tangential orbital swirl.
-                let pull = falloff * falloff * 140.0
-                let swirl = falloff * 115.0
-                fx = fx + ux * pull - uy * swirl
-                fy = fy + uy * pull + ux * swirl
-                boost = falloff
+        for x in 1..(wu - 1) {
+            let idx = row + x
+            let neighbors = curr[idx - 1] + curr[idx + 1] + curr[idx - wu] + curr[idx + wu]
+            let val = (neighbors * 0.5 - prev[idx]) * damp
+            next[idx] = std.f32.clamp(val, -3.0, 3.0)
+        }
+    }
+
+    total.to_u32()
+}
+
+@export("wl_render")
+pub fn wl_render(
+    curr: [f32],
+    mut rgba: [u8],
+    w: u32,
+    h: u32,
+    time: f32,
+    is_light: u32,
+) -> u32 {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu < 3 || hu < 3 {
+        return 0
+    }
+    let total = wu * hu
+    if curr.len() < total || rgba.len() < total * 4 {
+        return 0
+    }
+
+    let inv_w = 1.0 / std.f32.max(w.to_f32() - 1.0, 1.0)
+    let inv_h = 1.0 / std.f32.max(h.to_f32() - 1.0, 1.0)
+    let light_mode = is_light != 0
+
+    // Normalized dual light directions for silky studio-like specular highlights.
+    let l1x: f32 = -0.36
+    let l1y: f32 = -0.52
+    let l1z: f32 = 0.774
+    let l2x: f32 = 0.44
+    let l2y: f32 = 0.28
+    let l2z: f32 = 0.853
+
+    // Half-vectors with view direction (0, 0, 1).
+    let h1_len = std.f32.sqrt(l1x * l1x + l1y * l1y + (l1z + 1.0) * (l1z + 1.0))
+    let h1x = l1x / h1_len
+    let h1y = l1y / h1_len
+    let h1z = (l1z + 1.0) / h1_len
+
+    let h2_len = std.f32.sqrt(l2x * l2x + l2y * l2y + (l2z + 1.0) * (l2z + 1.0))
+    let h2x = l2x / h2_len
+    let h2y = l2y / h2_len
+    let h2z = (l2z + 1.0) / h2_len
+
+    let wave_scale: f32 = 1.15
+    let slope_gain: f32 = 2.65
+    let aspect = w.to_f32() / std.f32.max(h.to_f32(), 1.0)
+    let eps = 0.008
+
+    for y in 0..hu {
+        let row = y * wu
+        let y_up = if y > 0 { y - 1 } else { 0 }
+        let y_dn = if y + 1 < hu { y + 1 } else { hu - 1 }
+        let row_up = y_up * wu
+        let row_dn = y_dn * wu
+        let ny_coord = y.to_f32() * inv_h
+
+        for x in 0..wu {
+            let idx = row + x
+            let x_lt = if x > 0 { x - 1 } else { 0 }
+            let x_rt = if x + 1 < wu { x + 1 } else { wu - 1 }
+            let nx_coord = x.to_f32() * inv_w
+
+            // Combine interactive wave height with flowing ambient swells.
+            let h_c = ambient_height(nx_coord * aspect * 0.65, ny_coord * 0.95, time) + curr[idx] * wave_scale
+
+            // Analytic-ish central differences for smooth, band-free surface normals.
+            let a_dx = (
+                ambient_height((nx_coord + eps) * aspect * 0.65, ny_coord * 0.95, time)
+                - ambient_height((nx_coord - eps) * aspect * 0.65, ny_coord * 0.95, time)
+            ) * 18.0
+            let a_dy = (
+                ambient_height(nx_coord * aspect * 0.65, (ny_coord + eps) * 0.95, time)
+                - ambient_height(nx_coord * aspect * 0.65, (ny_coord - eps) * 0.95, time)
+            ) * 18.0
+
+            let w_dx = (curr[row + x_rt] - curr[row + x_lt]) * slope_gain
+            let w_dy = (curr[row_dn + x] - curr[row_up + x]) * slope_gain
+
+            let gx = a_dx + w_dx
+            let gy = a_dy + w_dy
+            let n_len = std.f32.sqrt(gx * gx + gy * gy + 1.0)
+            let snx = -gx / n_len
+            let sny = -gy / n_len
+            let snz = 1.0 / n_len
+
+            let diff1 = std.f32.max(snx * l1x + sny * l1y + snz * l1z, 0.0)
+            let diff2 = std.f32.max(snx * l2x + sny * l2y + snz * l2z, 0.0)
+            let ndh1 = std.f32.max(snx * h1x + sny * h1y + snz * h1z, 0.0)
+            let ndh2 = std.f32.max(snx * h2x + sny * h2y + snz * h2z, 0.0)
+
+            // High-exponent primary glint + broader secondary sheen for liquid gloss.
+            let s1 = ndh1 * ndh1
+            let s2 = s1 * s1
+            let s4 = s2 * s2
+            let spec1 = s4 * s4 * s4
+            let t1 = ndh2 * ndh2
+            let t2 = t1 * t1
+            let spec2 = t2 * t2 * 0.35
+
+            // Fresnel rim reflection (stronger on steep wave slopes).
+            let one_minus_nv = 1.0 - std.f32.clamp(snz, 0.0, 1.0)
+            let fresnel = one_minus_nv * one_minus_nv * 1.45
+
+            // Subtle caustic shimmer along curved wave crests.
+            let lap = (curr[row + x_lt] + curr[row + x_rt] + curr[row_up + x] + curr[row_dn + x]) * 0.25 - curr[idx]
+            let caustic = smoothstep(-0.08, 0.16, -lap) * 0.16 + smoothstep(0.05, 0.55, h_c) * 0.22
+            let depth = std.f32.clamp(0.5 + h_c * 0.62, 0.0, 1.0)
+
+            let out_r: f32 = 0.0
+            let out_g: f32 = 0.0
+            let out_b: f32 = 0.0
+
+            if light_mode {
+                // Warm alabaster/parchment trough -> glassy slate-cerulean -> crisp porcelain highlight.
+                let base_r = 0.87 - depth * 0.26
+                let base_g = 0.85 - depth * 0.13
+                let base_b = 0.81 + depth * 0.07
+                let shade = 0.72 + diff1 * 0.24 + diff2 * 0.10
+                out_r = base_r * shade + fresnel * 0.12 + caustic * 0.18 + spec1 * 0.52 + spec2 * 0.20
+                out_g = base_g * shade + fresnel * 0.18 + caustic * 0.24 + spec1 * 0.56 + spec2 * 0.22
+                out_b = base_b * shade + fresnel * 0.30 + caustic * 0.34 + spec1 * 0.62 + spec2 * 0.26
+            } else {
+                // Deep obsidian navy -> liquid steel-azure -> luminous ice-blue crest.
+                let base_r = 0.052 + depth * 0.088
+                let base_g = 0.082 + depth * 0.165
+                let base_b = 0.145 + depth * 0.245
+                let shade = 0.68 + diff1 * 0.34 + diff2 * 0.14
+                out_r = base_r * shade + fresnel * 0.18 + caustic * 0.10 + spec1 * 0.56 + spec2 * 0.14
+                out_g = base_g * shade + fresnel * 0.30 + caustic * 0.22 + spec1 * 0.70 + spec2 * 0.22
+                out_b = base_b * shade + fresnel * 0.44 + caustic * 0.36 + spec1 * 0.88 + spec2 * 0.30
             }
-        }
 
-        vx = (vx + fx * step) * damping
-        vy = (vy + fy * step) * damping
-
-        // Clamp speed to keep the field calm and readable.
-        let speed2 = vx * vx + vy * vy
-        let max_speed = 115.0
-        if speed2 > max_speed * max_speed {
-            let scale = max_speed / std.f32.sqrt(speed2)
-            vx = vx * scale
-            vy = vy * scale
-        }
-
-        let speed = std.f32.sqrt(vx * vx + vy * vy)
-        let target_energy = std.f32.clamp(speed / 90.0 + boost * 0.65, 0.0, 1.0)
-        energy = energy + (target_energy - energy) * std.f32.clamp(step * 4.0, 0.0, 1.0)
-
-        buf[base] = wrap_coord(x + vx * step, w)
-        buf[base + 1] = wrap_coord(y + vy * step, h)
-        buf[base + 2] = vx
-        buf[base + 3] = vy
-        buf[base + 4] = energy
-    }
-
-    count.to_u32()
-}
-
-@export("wl_impulse")
-pub fn wl_impulse(mut buf: [f32], px: f32, py: f32, radius: f32, strength: f32) -> u32 {
-    let count = buf.len() / STRIDE
-    let r = std.f32.max(radius, 1.0)
-    let r2 = r * r
-
-    for i in 0..count {
-        let base = i * STRIDE
-        let x = buf[base]
-        let y = buf[base + 1]
-        let dx = x - px
-        let dy = y - py
-        let d2 = dx * dx + dy * dy
-        if d2 > 1.0 && d2 < r2 {
-            let dist = std.f32.sqrt(d2)
-            let falloff = 1.0 - dist / r
-            let inv = 1.0 / dist
-            let ux = dx * inv
-            let uy = dy * inv
-            let push = falloff * strength
-            let twist = falloff * strength * 0.45
-            buf[base + 2] = buf[base + 2] + ux * push - uy * twist
-            buf[base + 3] = buf[base + 3] + uy * push + ux * twist
-            buf[base + 4] = std.f32.clamp(buf[base + 4] + falloff * 0.85, 0.0, 1.0)
+            let out_idx = idx * 4
+            rgba[out_idx] = to_byte(out_r)
+            rgba[out_idx + 1] = to_byte(out_g)
+            rgba[out_idx + 2] = to_byte(out_b)
+            rgba[out_idx + 3] = 255
         }
     }
 
-    count.to_u32()
+    total.to_u32()
 }
 
-test "stride matches particle layout" {
-    assert wl_stride() == 5
-}
-
-test "init seeds finite bounded particles" {
-    let buf: Vec<f32> = Vec.filled<f32>(50, 0.0)
-    let n = wl_init(mut buf, 640.0, 320.0, 42)
-    assert n == 10
-    for i in 0..10 {
-        let x = buf[i * 5]
-        let y = buf[i * 5 + 1]
-        let e = buf[i * 5 + 4]
-        assert !std.f32.is_nan(x) && x >= 0.0 && x < 640.0
-        assert !std.f32.is_nan(y) && y >= 0.0 && y < 320.0
-        assert e >= 0.0 && e <= 1.0
+test "init seeds finite heightfield" {
+    let prev = Vec.filled<f32>(32 * 16, 0.0)
+    let curr = Vec.filled<f32>(32 * 16, 0.0)
+    assert wl_init(mut prev, mut curr, 32, 16) == 32 * 16
+    for i in 0..(32 * 16) {
+        assert std.f32.is_finite(prev[i])
+        assert std.f32.is_finite(curr[i])
     }
 }
 
-test "step advances state without NaN" {
-    let buf: Vec<f32> = Vec.filled<f32>(25, 0.0)
-    assert wl_init(mut buf, 400.0, 200.0, 7) == 5
-    let x0 = buf[0]
-    let y0 = buf[1]
-    for f in 0..12 {
-        let t = f.to_f32() * 0.016
-        assert wl_step(mut buf, 400.0, 200.0, 0.016, t, 200.0, 100.0, 1.0) == 5
-    }
-    assert buf[0] != x0 || buf[1] != y0
-    for k in 0..25 {
-        assert std.f32.is_finite(buf[k])
+test "disturb displaces target center" {
+    let curr = Vec.filled<f32>(32 * 16, 0.0)
+    let touched = wl_disturb(mut curr, 32, 16, 16.0, 8.0, 4.0, -1.2)
+    assert touched > 0
+    assert curr[8 * 32 + 16] < -0.5
+    assert curr[0] == 0.0
+}
+
+test "step propagates waves smoothly without NaN" {
+    let prev = Vec.filled<f32>(32 * 16, 0.0)
+    let curr = Vec.filled<f32>(32 * 16, 0.0)
+    let next = Vec.filled<f32>(32 * 16, 0.0)
+    assert wl_disturb(mut curr, 32, 16, 16.0, 8.0, 3.0, 1.5) > 0
+    assert wl_step(prev, curr, mut next, 32, 16, 0.0, 0.97) == 32 * 16
+    assert next[8 * 32 + 18] != 0.0
+    for i in 0..(32 * 16) {
+        assert std.f32.is_finite(next[i])
+        assert next[i] >= -3.0 && next[i] <= 3.0
     }
 }
 
-test "impulse pushes nearby particles" {
-    let buf: Vec<f32> = Vec.filled<f32>(10, 0.0)
-    // Particle 0 near impulse, particle 1 far away.
-    buf[0] = 120.0
-    buf[1] = 100.0
-    buf[5] = 500.0
-    buf[6] = 500.0
-    assert wl_impulse(mut buf, 100.0, 100.0, 180.0, 80.0) == 2
-    assert buf[2] > 0.0
-    assert buf[7] == 0.0
+test "render outputs varied opaque RGBA in dark and light modes" {
+    let prev = Vec.filled<f32>(24 * 12, 0.0)
+    let curr = Vec.filled<f32>(24 * 12, 0.0)
+    let rgba = Vec.filled<u8>(24 * 12 * 4, 0)
+    assert wl_init(mut prev, mut curr, 24, 12) == 24 * 12
+
+    assert wl_render(curr, mut rgba, 24, 12, 0.4, 0) == 24 * 12
+    let dark_r0 = rgba[0]
+    let dark_mid = rgba[(6 * 24 + 12) * 4 + 2]
+    assert rgba[3] == 255 && rgba[(6 * 24 + 12) * 4 + 3] == 255
+    assert dark_r0 != rgba[(6 * 24 + 12) * 4] || dark_mid != rgba[2]
+
+    assert wl_render(curr, mut rgba, 24, 12, 0.4, 1) == 24 * 12
+    assert rgba[3] == 255
+    assert rgba[0] > dark_r0
 }

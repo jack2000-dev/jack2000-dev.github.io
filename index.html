@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>jack2000</title>
-  <meta name="description" content="Personal portfolio, Blood WebAssembly visual experiments, and portable AI agent skills by jack2000-dev.">
+  <meta name="description" content="Personal portfolio, interactive liquid surface visual, and portable AI agent skills by jack2000-dev.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Serif:ital,wght@0,400;0,500;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -12,6 +12,7 @@
     :root[data-theme="dark"] {
       --bg:      #121722;
       --surface: #161c28;
+      --active:  #212a3b;
       --text:    #e6edf3;
       --muted:   #8b949e;
       --border:  #2a3240;
@@ -21,6 +22,7 @@
     :root[data-theme="light"] {
       --bg:      #F2EDE3;
       --surface: #e8e0d2;
+      --active:  #dcd3c2;
       --text:    #24292f;
       --muted:   #57606a;
       --border:  #ccc3b3;
@@ -50,6 +52,7 @@
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
+      gap: 1rem;
       margin-bottom: 2rem;
     }
 
@@ -65,6 +68,40 @@
       font-size: 0.85rem;
       color: var(--muted);
       font-style: italic;
+    }
+
+    /* ── 3-way Appearance Control ── */
+    .theme-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      overflow: hidden;
+      background: var(--surface);
+      margin-top: 0.2rem;
+      flex-shrink: 0;
+    }
+
+    .theme-btn {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.66rem;
+      background: none;
+      border: none;
+      border-right: 1px solid var(--border);
+      color: var(--muted);
+      padding: 0.28rem 0.56rem;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+      white-space: nowrap;
+    }
+    .theme-btn:last-child {
+      border-right: none;
+    }
+    .theme-btn:hover {
+      color: var(--text);
+    }
+    .theme-btn[aria-pressed="true"] {
+      background: var(--active);
+      color: var(--text);
     }
 
     .btn-ghost {
@@ -118,10 +155,10 @@
       color: var(--muted);
     }
 
-    /* ── Interactive Blood → Wasm canvas ── */
+    /* ── Interactive liquid surface canvas ── */
     .lab-frame {
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 8px;
       overflow: hidden;
       background: var(--surface);
     }
@@ -130,7 +167,7 @@
       display: block;
       width: 100%;
       height: 270px;
-      cursor: crosshair;
+      cursor: pointer;
       touch-action: none;
     }
 
@@ -145,6 +182,12 @@
       font-family: "JetBrains Mono", monospace;
       font-size: 0.67rem;
       color: var(--muted);
+    }
+
+    .lab-meta {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
     }
 
     .lab-controls {
@@ -188,15 +231,6 @@
       font-size: 0.9rem;
       color: var(--muted);
       margin-bottom: 1rem;
-    }
-
-    .lead a {
-      color: var(--accent);
-      text-decoration: none;
-    }
-    .lead a:hover {
-      color: var(--accent-h);
-      text-decoration: underline;
     }
 
     /* ── Lists ── */
@@ -261,6 +295,7 @@
 
     @media (max-width: 520px) {
       body { padding: 2.25rem 1rem 3.5rem; }
+      header { flex-wrap: wrap; gap: 0.75rem; }
       #wasm-canvas { height: 225px; }
       .label-row { flex-direction: column; gap: 0.15rem; }
       .item { column-gap: 0.75rem; }
@@ -275,21 +310,23 @@
         <div class="site-title">JACK2000-dev</div>
         <div class="site-sub">quality over quantity</div>
       </div>
-      <button class="btn-ghost" id="theme-toggle" aria-label="Toggle color theme" style="margin-top:0.25rem;">light</button>
+      <div class="theme-group" role="group" aria-label="Appearance">
+        <button class="theme-btn" type="button" data-mode="system" aria-pressed="true">system</button>
+        <button class="theme-btn" type="button" data-mode="light" aria-pressed="false">light</button>
+        <button class="theme-btn" type="button" data-mode="dark" aria-pressed="false">dark</button>
+      </div>
     </header>
 
     <main>
 
-      <section aria-labelledby="wasm-heading">
-        <div class="label-row">
-          <h2 class="label" id="wasm-heading">Wasm Experiment</h2>
-          <span class="label-hint">move to swirl · click to pulse</span>
-        </div>
-
+      <section aria-label="Interactive liquid visual">
         <div class="lab-frame">
-          <canvas id="wasm-canvas" aria-label="Interactive particle flow field simulated in Blood compiled to WebAssembly"></canvas>
+          <canvas id="wasm-canvas" aria-label="Interactive liquid surface visual"></canvas>
           <div class="lab-bar">
-            <span id="wasm-status">loading blood → wasm…</span>
+            <div class="lab-meta">
+              <span id="wasm-status">loading…</span>
+              <span>· move to ripple · click to splash</span>
+            </div>
             <div class="lab-controls">
               <button class="btn-ghost" id="wasm-toggle" type="button">pause</button>
               <button class="btn-ghost" id="wasm-reset" type="button">reset</button>
@@ -423,29 +460,48 @@
   <script>
     (function () {
       var html = document.documentElement;
-      var btn  = document.getElementById('theme-toggle');
+      var mq = window.matchMedia('(prefers-color-scheme: light)');
+      var buttons = Array.prototype.slice.call(document.querySelectorAll('.theme-btn'));
+      var currentMode = 'system';
 
-      function apply(theme) {
-        html.setAttribute('data-theme', theme);
-        btn.textContent = theme === 'dark' ? 'light' : 'dark';
-        try { localStorage.setItem('theme', theme); } catch (_) {}
+      function resolveTheme(mode) {
+        if (mode === 'light' || mode === 'dark') return mode;
+        return mq.matches ? 'light' : 'dark';
+      }
+
+      function applyMode(mode, persist) {
+        currentMode = (mode === 'light' || mode === 'dark' || mode === 'system') ? mode : 'system';
+        var resolved = resolveTheme(currentMode);
+        html.setAttribute('data-theme', resolved);
+
+        buttons.forEach(function (btn) {
+          btn.setAttribute('aria-pressed', String(btn.getAttribute('data-mode') === currentMode));
+        });
+
+        if (persist) {
+          try { localStorage.setItem('theme-mode', currentMode); } catch (_) {}
+        }
         window.dispatchEvent(new Event('themechange'));
       }
 
       var saved = null;
-      try { saved = localStorage.getItem('theme'); } catch (_) {}
+      try { saved = localStorage.getItem('theme-mode'); } catch (_) {}
+      applyMode(saved || 'system', false);
 
-      if (saved === 'dark' || saved === 'light') {
-        apply(saved);
-      } else if (window.matchMedia('(prefers-color-scheme: light)').matches) {
-        apply('light');
-      } else {
-        apply('dark');
-      }
-
-      btn.addEventListener('click', function () {
-        apply(html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+      buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          applyMode(btn.getAttribute('data-mode'), true);
+        });
       });
+
+      var onSystemChange = function () {
+        if (currentMode === 'system') applyMode('system', false);
+      };
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onSystemChange);
+      } else if (typeof mq.addListener === 'function') {
+        mq.addListener(onSystemChange);
+      }
 
       var copyBtn = document.getElementById('copy-cmd');
       var cmdEl = document.getElementById('install-cmd');

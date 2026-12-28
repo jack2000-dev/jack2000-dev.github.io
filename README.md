@@ -1,10 +1,10 @@
 # jack2000-dev.github.io
 
-Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featuring an interactive **Blood → WebAssembly** visual lab, portable AI agent skills ([jack2000-dev/skills](https://github.com/jack2000-dev/skills)), and archived reference notes.
+Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featuring an interactive liquid surface visual simulated in [Blood](https://github.com/anomalyco/blood) / WebAssembly, portable AI agent skills ([jack2000-dev/skills](https://github.com/jack2000-dev/skills)), and archived reference notes.
 
-## Blood → WebAssembly Lab
+## Liquid Surface Lab
 
-The hero particle flow field simulation is written in safe [Blood](https://github.com/anomalyco/blood) (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~6.4 KB raw / ~3.2 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the particle buffer in Wasm linear memory via `blood_alloc` and renders each frame onto HTML Canvas 2D.
+The hero liquid surface is a 2D damped wave heightfield blended with domain-warped ambient swells and surface-normal specular/Fresnel shading, written in pure safe Blood (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~9.3 KB raw / ~4.7 KB gzipped). JavaScript (`assets/wasm-canvas.js`) manages the heightfield ping-pong buffers in Wasm linear memory via `blood_alloc` and blits the shaded RGBA frame smoothly onto HTML Canvas.
 
 ### Rebuild `assets/visual.wasm`
 

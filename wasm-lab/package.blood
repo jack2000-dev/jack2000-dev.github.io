@@ -1,8 +1,8 @@
 Package {
     name: "wasm_lab"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     ffi: Ffi {
-        symbols: ["wl_stride", "wl_init", "wl_step", "wl_impulse"]
+        symbols: ["wl_init", "wl_disturb", "wl_step", "wl_render"]
     }
 }

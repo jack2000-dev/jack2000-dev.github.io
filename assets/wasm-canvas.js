@@ -8,19 +8,29 @@
   var ctx = canvas.getContext('2d');
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var PARTICLE_COUNT = 165;
-  var LINK_DIST = 78;
-  var LINK_DIST2 = LINK_DIST * LINK_DIST;
+  var SIM_W = 220;
+  var SIM_H = 92;
+  var CELL_COUNT = SIM_W * SIM_H;
+  var RGBA_LEN = CELL_COUNT * 4;
+  var DAMPING = 0.976;
+
+  var offscreen = document.createElement('canvas');
+  offscreen.width = SIM_W;
+  offscreen.height = SIM_H;
+  var offCtx = offscreen.getContext('2d');
+  var imageData = offCtx.createImageData(SIM_W, SIM_H);
 
   var exports = null;
-  var bufPtr = 0;
-  var bufLen = 0;
-  var stride = 5;
+  var prevPtr = 0;
+  var currPtr = 0;
+  var nextPtr = 0;
+  var rgbaPtr = 0;
+
   var width = 660;
   var height = 270;
   var simTime = 0;
-  var seed = 20261228;
-  var rawKB = '—';
+  var nextDropAt = 2.6;
+  var dropPhase = 0;
 
   var running = !reducedMotion;
   var rafId = 0;
@@ -29,139 +39,72 @@
   var fpsFrames = 0;
   var displayFps = 0;
 
-  var pointer = { x: 0, y: 0, active: false };
-  var ripples = [];
+  var lastPointer = null;
+  var pointerDown = false;
 
-  function palette() {
-    var dark = document.documentElement.getAttribute('data-theme') !== 'light';
-    if (dark) {
-      return {
-        bg: '#0f141e',
-        lineRgb: '121, 192, 255',
-        nodeBaseRgb: '139, 148, 158',
-        nodeHotRgb: '121, 192, 255',
-        rippleRgb: '121, 192, 255',
-        lineAlpha: 0.24,
-        grid: 'rgba(139, 148, 158, 0.045)'
-      };
-    }
-    return {
-      bg: '#ebe4d8',
-      lineRgb: '9, 105, 218',
-      nodeBaseRgb: '87, 96, 106',
-      nodeHotRgb: '9, 105, 218',
-      rippleRgb: '9, 105, 218',
-      lineAlpha: 0.20,
-      grid: 'rgba(36, 41, 47, 0.045)'
-    };
+  function isLightTheme() {
+    return document.documentElement.getAttribute('data-theme') === 'light';
   }
 
   function updateStatus() {
     if (!exports) return;
     var fpsText = running ? (displayFps ? displayFps + ' fps' : 'running') : 'paused';
-    statusEl.textContent = 'blood → wasm · ' + rawKB + ' KB · ' + fpsText;
+    statusEl.textContent = fpsText;
     toggleBtn.textContent = running ? 'pause' : 'play';
     toggleBtn.setAttribute('aria-pressed', String(!running));
   }
 
-  function resize(reinit) {
+  function resize() {
     var rect = canvas.getBoundingClientRect();
     var nextW = Math.max(240, Math.round(rect.width || 660));
-    var nextH = Math.max(200, Math.round(rect.height || 270));
+    var nextH = Math.max(180, Math.round(rect.height || 270));
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     canvas.width = Math.round(nextW * dpr);
     canvas.height = Math.round(nextH * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
-    var changed = Math.abs(nextW - width) > 24 || Math.abs(nextH - height) > 24;
     width = nextW;
     height = nextH;
 
-    if (exports && (reinit || changed)) {
-      exports.wl_init(bufPtr, bufLen, width, height, seed >>> 0);
-      if (reducedMotion) {
-        for (var i = 0; i < 8; i++) {
-          exports.wl_step(bufPtr, bufLen, width, height, 0.016, i * 0.016, 0, 0, 0);
-        }
-      }
-      render();
-    }
+    if (exports) render();
   }
 
   function render() {
     if (!exports) return;
-    var view = new Float32Array(exports.memory.buffer, bufPtr, bufLen);
-    var p = palette();
+    exports.wl_render(currPtr, CELL_COUNT, rgbaPtr, RGBA_LEN, SIM_W, SIM_H, simTime, isLightTheme() ? 1 : 0);
+    var src = new Uint8ClampedArray(exports.memory.buffer, rgbaPtr, RGBA_LEN);
+    imageData.data.set(src);
+    offCtx.putImageData(imageData, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(offscreen, 0, 0, width, height);
+  }
 
-    ctx.fillStyle = p.bg;
-    ctx.fillRect(0, 0, width, height);
+  function stepOnce() {
+    exports.wl_step(prevPtr, CELL_COUNT, currPtr, CELL_COUNT, nextPtr, CELL_COUNT, SIM_W, SIM_H, simTime, DAMPING);
+    var tmp = prevPtr;
+    prevPtr = currPtr;
+    currPtr = nextPtr;
+    nextPtr = tmp;
+  }
 
-    // Subtle hairline coordinate grid for an editorial instrument feel.
-    ctx.strokeStyle = p.grid;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    var gridStep = 44;
-    for (var gx = gridStep; gx < width; gx += gridStep) {
-      ctx.moveTo(gx + 0.5, 0);
-      ctx.lineTo(gx + 0.5, height);
-    }
-    for (var gy = gridStep; gy < height; gy += gridStep) {
-      ctx.moveTo(0, gy + 0.5);
-      ctx.lineTo(width, gy + 0.5);
-    }
-    ctx.stroke();
+  function disturbAt(clientX, clientY, radius, strength) {
+    if (!exports) return;
+    var rect = canvas.getBoundingClientRect();
+    var gx = ((clientX - rect.left) / Math.max(rect.width, 1)) * (SIM_W - 1);
+    var gy = ((clientY - rect.top) / Math.max(rect.height, 1)) * (SIM_H - 1);
+    exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, gx, gy, radius, strength);
+    return { x: gx, y: gy };
+  }
 
-    // Expanding click ripples.
-    for (var r = ripples.length - 1; r >= 0; r--) {
-      var rp = ripples[r];
-      ctx.beginPath();
-      ctx.arc(rp.x, rp.y, rp.radius, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(' + p.rippleRgb + ', ' + (rp.alpha * 0.45).toFixed(3) + ')';
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
-    }
-
-    // Proximity edges between particles.
-    ctx.lineWidth = 0.85;
-    for (var i = 0; i < PARTICLE_COUNT; i++) {
-      var bi = i * stride;
-      var xi = view[bi];
-      var yi = view[bi + 1];
-      var ei = view[bi + 4];
-      for (var j = i + 1; j < PARTICLE_COUNT; j++) {
-        var bj = j * stride;
-        var dx = xi - view[bj];
-        var dy = yi - view[bj + 1];
-        var d2 = dx * dx + dy * dy;
-        if (d2 < LINK_DIST2) {
-          var t = 1 - Math.sqrt(d2) / LINK_DIST;
-          var eBoost = 0.55 + (ei + view[bj + 4]) * 0.45;
-          var alpha = Math.min(0.62, t * t * p.lineAlpha * eBoost * 1.45);
-          ctx.strokeStyle = 'rgba(' + p.lineRgb + ', ' + alpha.toFixed(3) + ')';
-          ctx.beginPath();
-          ctx.moveTo(xi, yi);
-          ctx.lineTo(view[bj], view[bj + 1]);
-          ctx.stroke();
-        }
-      }
-    }
-
-    // Particle nodes.
-    for (var k = 0; k < PARTICLE_COUNT; k++) {
-      var bk = k * stride;
-      var x = view[bk];
-      var y = view[bk + 1];
-      var e = view[bk + 4];
-      var radius = 1.15 + e * 1.55;
-      var useHot = e > 0.32;
-      ctx.fillStyle = useHot
-        ? 'rgba(' + p.nodeHotRgb + ', ' + (0.42 + e * 0.55).toFixed(3) + ')'
-        : 'rgba(' + p.nodeBaseRgb + ', ' + (0.42 + e * 0.35).toFixed(3) + ')';
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    }
+  function dropAmbientRipple() {
+    dropPhase += 1.91;
+    var gx = SIM_W * (0.2 + 0.6 * (0.5 + 0.5 * Math.sin(dropPhase * 1.13)));
+    var gy = SIM_H * (0.22 + 0.56 * (0.5 + 0.5 * Math.cos(dropPhase * 0.87)));
+    exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, gx, gy, 6.5, -0.55);
   }
 
   function frame(ts) {
@@ -174,25 +117,12 @@
     lastTs = ts;
     simTime += dt;
 
-    exports.wl_step(
-      bufPtr,
-      bufLen,
-      width,
-      height,
-      dt,
-      simTime,
-      pointer.x,
-      pointer.y,
-      pointer.active ? 1.0 : 0.0
-    );
-
-    for (var r = ripples.length - 1; r >= 0; r--) {
-      var rp = ripples[r];
-      rp.radius += dt * 210;
-      rp.alpha -= dt * 1.35;
-      if (rp.alpha <= 0) ripples.splice(r, 1);
+    if (simTime >= nextDropAt) {
+      dropAmbientRipple();
+      nextDropAt = simTime + 3.4 + (Math.sin(dropPhase * 2.3) + 1) * 1.1;
     }
 
+    stepOnce();
     render();
 
     fpsAccum += dt;
@@ -215,34 +145,47 @@
     updateStatus();
   }
 
-  function pointerCoords(ev) {
-    var rect = canvas.getBoundingClientRect();
-    return {
-      x: ev.clientX - rect.left,
-      y: ev.clientY - rect.top
-    };
-  }
-
   canvas.addEventListener('pointermove', function (ev) {
-    var pos = pointerCoords(ev);
-    pointer.x = pos.x;
-    pointer.y = pos.y;
-    pointer.active = true;
+    if (!exports) return;
+    var rect = canvas.getBoundingClientRect();
+    var gx = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * (SIM_W - 1);
+    var gy = ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * (SIM_H - 1);
+    var strength = pointerDown ? -0.95 : -0.46;
+    var radius = pointerDown ? 7.0 : 5.2;
+
+    if (lastPointer) {
+      var dx = gx - lastPointer.x;
+      var dy = gy - lastPointer.y;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      var steps = Math.max(1, Math.min(6, Math.ceil(dist / 3.5)));
+      for (var s = 1; s <= steps; s++) {
+        var t = s / steps;
+        exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, lastPointer.x + dx * t, lastPointer.y + dy * t, radius, strength * 0.72);
+      }
+    } else {
+      exports.wl_disturb(currPtr, CELL_COUNT, SIM_W, SIM_H, gx, gy, radius, strength);
+    }
+    lastPointer = { x: gx, y: gy };
+    if (!running) render();
   });
 
   canvas.addEventListener('pointerleave', function () {
-    pointer.active = false;
+    lastPointer = null;
+    pointerDown = false;
+  });
+
+  canvas.addEventListener('pointerup', function () {
+    pointerDown = false;
   });
 
   canvas.addEventListener('pointerdown', function (ev) {
     if (!exports) return;
-    var pos = pointerCoords(ev);
-    pointer.x = pos.x;
-    pointer.y = pos.y;
-    pointer.active = true;
-    exports.wl_impulse(bufPtr, bufLen, pos.x, pos.y, 175, 115);
-    ripples.push({ x: pos.x, y: pos.y, radius: 6, alpha: 1 });
-    if (!running) render();
+    pointerDown = true;
+    lastPointer = disturbAt(ev.clientX, ev.clientY, 9.5, -1.65) || null;
+    if (!running) {
+      stepOnce();
+      render();
+    }
   });
 
   toggleBtn.addEventListener('click', function () {
@@ -260,15 +203,10 @@
 
   resetBtn.addEventListener('click', function () {
     if (!exports) return;
-    seed = (seed + 104729) >>> 0;
     simTime = 0;
-    ripples.length = 0;
-    exports.wl_init(bufPtr, bufLen, width, height, seed);
-    if (!running) {
-      for (var i = 0; i < 6; i++) {
-        exports.wl_step(bufPtr, bufLen, width, height, 0.016, i * 0.016, 0, 0, 0);
-      }
-    }
+    nextDropAt = 2.6;
+    exports.wl_init(prevPtr, CELL_COUNT, currPtr, CELL_COUNT, SIM_W, SIM_H);
+    for (var i = 0; i < 6; i++) stepOnce();
     render();
   });
 
@@ -281,7 +219,6 @@
     }
   });
 
-  // Re-render colors immediately when the page theme switches.
   window.addEventListener('themechange', function () {
     if (exports) render();
   });
@@ -289,14 +226,12 @@
   var resizeTimer = 0;
   window.addEventListener('resize', function () {
     window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(function () {
-      resize(false);
-    }, 120);
+    resizeTimer = window.setTimeout(resize, 100);
   });
 
-  function loadWasm() {
+  function load() {
     if (typeof WebAssembly === 'undefined') {
-      statusEl.textContent = 'WebAssembly unavailable in this browser';
+      statusEl.textContent = 'unavailable';
       toggleBtn.disabled = true;
       resetBtn.disabled = true;
       return;
@@ -308,7 +243,6 @@
         return res.arrayBuffer();
       })
       .then(function (bytes) {
-        rawKB = (bytes.byteLength / 1024).toFixed(1);
         return WebAssembly.instantiate(bytes, {});
       })
       .then(function (result) {
@@ -316,26 +250,27 @@
         if (typeof exports.__wasm_call_ctors === 'function') {
           exports.__wasm_call_ctors();
         }
-        stride = exports.wl_stride() >>> 0;
-        bufLen = PARTICLE_COUNT * stride;
-        bufPtr = exports.blood_alloc(bufLen * 4, 16) >>> 0;
-        if (!bufPtr) throw new Error('blood_alloc failed');
-
-        resize(true);
-        // Warm the initial frame so edges and energies look natural immediately.
-        for (var i = 0; i < 10; i++) {
-          exports.wl_step(bufPtr, bufLen, width, height, 0.016, i * 0.016, 0, 0, 0);
+        prevPtr = exports.blood_alloc(CELL_COUNT * 4, 16) >>> 0;
+        currPtr = exports.blood_alloc(CELL_COUNT * 4, 16) >>> 0;
+        nextPtr = exports.blood_alloc(CELL_COUNT * 4, 16) >>> 0;
+        rgbaPtr = exports.blood_alloc(RGBA_LEN, 16) >>> 0;
+        if (!prevPtr || !currPtr || !nextPtr || !rgbaPtr) {
+          throw new Error('alloc failed');
         }
-        render();
+
+        exports.wl_init(prevPtr, CELL_COUNT, currPtr, CELL_COUNT, SIM_W, SIM_H);
+        // Warm several steps so ripples already fan softly on first paint.
+        for (var i = 0; i < 8; i++) stepOnce();
+        resize();
         updateStatus();
         if (running) startLoop();
       })
-      .catch(function (err) {
-        statusEl.textContent = 'wasm failed to load (' + err.message + ')';
+      .catch(function () {
+        statusEl.textContent = 'unavailable';
         toggleBtn.disabled = true;
         resetBtn.disabled = true;
       });
   }
 
-  loadWasm();
+  load();
 }());
