@@ -12,7 +12,6 @@
     :root[data-theme="dark"] {
       --bg:      #121722;
       --surface: #161c28;
-      --active:  #212a3b;
       --text:    #e6edf3;
       --muted:   #8b949e;
       --border:  #2a3240;
@@ -22,7 +21,6 @@
     :root[data-theme="light"] {
       --bg:      #F2EDE3;
       --surface: #e8e0d2;
-      --active:  #dcd3c2;
       --text:    #24292f;
       --muted:   #57606a;
       --border:  #ccc3b3;
@@ -68,40 +66,6 @@
       font-size: 0.85rem;
       color: var(--muted);
       font-style: italic;
-    }
-
-    /* ── 3-way Appearance Control ── */
-    .theme-group {
-      display: inline-flex;
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      overflow: hidden;
-      background: var(--surface);
-      margin-top: 0.2rem;
-      flex-shrink: 0;
-    }
-
-    .theme-btn {
-      font-family: "JetBrains Mono", monospace;
-      font-size: 0.66rem;
-      background: none;
-      border: none;
-      border-right: 1px solid var(--border);
-      color: var(--muted);
-      padding: 0.28rem 0.56rem;
-      cursor: pointer;
-      transition: background 0.15s, color 0.15s;
-      white-space: nowrap;
-    }
-    .theme-btn:last-child {
-      border-right: none;
-    }
-    .theme-btn:hover {
-      color: var(--text);
-    }
-    .theme-btn[aria-pressed="true"] {
-      background: var(--active);
-      color: var(--text);
     }
 
     .btn-ghost {
@@ -310,11 +274,7 @@
         <div class="site-title">JACK2000-dev</div>
         <div class="site-sub">quality over quantity</div>
       </div>
-      <div class="theme-group" role="group" aria-label="Appearance">
-        <button class="theme-btn" type="button" data-mode="system" aria-pressed="true">system</button>
-        <button class="theme-btn" type="button" data-mode="light" aria-pressed="false">light</button>
-        <button class="theme-btn" type="button" data-mode="dark" aria-pressed="false">dark</button>
-      </div>
+      <button class="btn-ghost" id="theme-toggle" type="button" aria-label="Appearance" style="margin-top: 0.25rem;">system</button>
     </header>
 
     <main>
@@ -461,7 +421,8 @@
     (function () {
       var html = document.documentElement;
       var mq = window.matchMedia('(prefers-color-scheme: light)');
-      var buttons = Array.prototype.slice.call(document.querySelectorAll('.theme-btn'));
+      var toggleBtn = document.getElementById('theme-toggle');
+      var modes = ['system', 'light', 'dark'];
       var currentMode = 'system';
 
       function resolveTheme(mode) {
@@ -470,13 +431,17 @@
       }
 
       function applyMode(mode, persist) {
-        currentMode = (mode === 'light' || mode === 'dark' || mode === 'system') ? mode : 'system';
+        currentMode = modes.indexOf(mode) !== -1 ? mode : 'system';
         var resolved = resolveTheme(currentMode);
         html.setAttribute('data-theme', resolved);
 
-        buttons.forEach(function (btn) {
-          btn.setAttribute('aria-pressed', String(btn.getAttribute('data-mode') === currentMode));
-        });
+        if (toggleBtn) {
+          var nextMode = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+          var label = 'Appearance: ' + currentMode + ' (click to switch to ' + nextMode + ')';
+          toggleBtn.textContent = currentMode;
+          toggleBtn.setAttribute('aria-label', label);
+          toggleBtn.setAttribute('title', label);
+        }
 
         if (persist) {
           try { localStorage.setItem('theme-mode', currentMode); } catch (_) {}
@@ -488,11 +453,12 @@
       try { saved = localStorage.getItem('theme-mode'); } catch (_) {}
       applyMode(saved || 'system', false);
 
-      buttons.forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          applyMode(btn.getAttribute('data-mode'), true);
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', function () {
+          var nextMode = modes[(modes.indexOf(currentMode) + 1) % modes.length];
+          applyMode(nextMode, true);
         });
-      });
+      }
 
       var onSystemChange = function () {
         if (currentMode === 'system') applyMode('system', false);
