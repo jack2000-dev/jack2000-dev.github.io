@@ -1,12 +1,18 @@
 namespace wasm_lab
 
-// Viscous alien slime / sci-fi lava metaball simulation.
-// Blob layout in flat f32 buffer: [x, y, vx, vy, radius, phase].
-const STRIDE: u64 = 6
+// Tensura-inspired cel-shaded anime slime with soft-body spring lobes,
+// bouncy mini-slime droplets, Rimuru-style expression, and floating magicules.
+// State layout: 10 slots x 8 f32s = 80 f32s.
+//   Slot 0 (body):     [x, y, vx, vy, base_r, squish, squish_v, happy_timer]
+//   Slots 1..4 (lobe): [x, y, vx, vy, radius, rest_dx, rest_dy, lag_k]
+//   Slots 5..9 (drop): [x, y, vx, vy, radius, active, phase, age]
+const STRIDE: u64 = 8
+const ENTITIES: u64 = 10
+const STATE_LEN: u64 = 80
 
-@export("wl_blob_stride")
-pub fn wl_blob_stride() -> u32 {
-    STRIDE.to_u32()
+@export("wl_state_len")
+pub fn wl_state_len() -> u32 {
+    STATE_LEN.to_u32()
 }
 
 @overflow(wrap)
@@ -33,204 +39,345 @@ priv fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn floor_line(h: f32) -> f32 {
+    h * 0.77
+}
+
+priv fn slime_radius(h: f32) -> f32 {
+    h * 0.255
+}
+
+priv fn cloud_alpha(xf: f32, yf: f32, cx: f32, cy: f32, scale: f32) -> f32 {
+    // 3 overlapping rounded puffs flattened cleanly on the bottom for classic anime clouds.
+    let dx0 = (xf - cx) / (scale * 1.45)
+    let dy0 = (yf - cy) / (scale * 0.72)
+    let dx1 = (xf - (cx - scale * 0.95)) / (scale * 0.90)
+    let dy1 = (yf - (cy + scale * 0.14)) / (scale * 0.56)
+    let dx2 = (xf - (cx + scale * 0.98)) / (scale * 0.95)
+    let dy2 = (yf - (cy + scale * 0.16)) / (scale * 0.58)
+    let dx3 = (xf - (cx - scale * 0.28)) / (scale * 0.80)
+    let dy3 = (yf - (cy - scale * 0.36)) / (scale * 0.62)
+
+    let d = std.f32.min(
+        std.f32.min(dx0 * dx0 + dy0 * dy0, dx1 * dx1 + dy1 * dy1),
+        std.f32.min(dx2 * dx2 + dy2 * dy2, dx3 * dx3 + dy3 * dy3),
+    )
+    let puff = 1.0 - smoothstep(0.86, 1.04, d)
+    let flat_base = 1.0 - smoothstep(cy + scale * 0.42, cy + scale * 0.52, yf)
+    puff * flat_base
+}
+
+priv fn eye_dist(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, arch: f32) -> f32 {
+    // Evaluates distance to a gentle parabolic arc (sleek neutral line or happy ^ smile).
+    let nx = std.f32.clamp((px - cx) / std.f32.max(half_w, 0.5), -1.0, 1.0)
+    let qx = cx + nx * half_w
+    let qy = cy - arch * (1.0 - nx * nx)
+    let dx = px - qx
+    let dy = py - qy
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
 @export("wl_init")
-pub fn wl_init(mut blobs: [f32], width: f32, height: f32, seed: u32) -> u32 {
-    let count = blobs.len() / STRIDE
-    let w = std.f32.max(width, 20.0)
-    let h = std.f32.max(height, 20.0)
-    let min_dim = std.f32.min(w, h)
-    let rng = if seed == 0 { 2463534242 } else { seed }
+pub fn wl_init(mut st: [f32], w: f32, h: f32, seed: u32) -> u32 {
+    if st.len() < STATE_LEN {
+        return 0
+    }
+    let wf = std.f32.max(w, 64.0)
+    let hf = std.f32.max(h, 48.0)
+    let br = slime_radius(hf)
+    let fx = wf * 0.5
+    let fy = floor_line(hf) - br * 0.72
+    let rng = if seed == 0 { 7772026 } else { seed }
 
-    for i in 0..count {
-        let base = i * STRIDE
-        rng = next_rand(rng)
-        let fx = rand_unit(rng)
-        rng = next_rand(rng)
-        let fy = rand_unit(rng)
-        rng = next_rand(rng)
-        let fr = rand_unit(rng)
-        rng = next_rand(rng)
-        let angle = rand_unit(rng) * std.f32.TAU
-        rng = next_rand(rng)
-        let speed = 5.0 + rand_unit(rng) * 9.0
-        rng = next_rand(rng)
-        let phase = rand_unit(rng) * std.f32.TAU
+    // Slot 0: main Rimuru-style slime body.
+    st[0] = fx
+    st[1] = fy
+    st[2] = 0.0
+    st[3] = 0.0
+    st[4] = br
+    st[5] = 0.0
+    st[6] = 0.0
+    st[7] = 0.0
 
-        // Mix large slow lava masses, medium merging blobs, and tiny satellite droplets.
-        let radius = if i < 4 {
-            min_dim * (0.112 + fr * 0.036)
-        } else if i < 11 {
-            min_dim * (0.074 + fr * 0.030)
-        } else {
-            min_dim * (0.046 + fr * 0.022)
-        }
+    // Slots 1..4: tucked-in soft-body jelly lobes for a plump mochi/Rimuru dome (no pointy ears).
+    let lobe_offsets_x: [f32; 4] = [-0.42, 0.42, 0.0, 0.16]
+    let lobe_offsets_y: [f32; 4] = [0.30, 0.30, -0.34, -0.14]
+    let lobe_r_mult: [f32; 4] = [0.54, 0.54, 0.56, 0.50]
+    let lobe_lag: [f32; 4] = [135.0, 135.0, 105.0, 120.0]
 
-        // Spread blobs across the frame so multiple distinct masses bridge organically.
-        let x = w * (0.10 + fx * 0.80)
-        let y = h * (0.16 + fy * 0.68)
-
-        blobs[base] = x
-        blobs[base + 1] = y
-        blobs[base + 2] = std.f32.cos(angle) * speed
-        blobs[base + 3] = std.f32.sin(angle) * speed * 0.7
-        blobs[base + 4] = radius
-        blobs[base + 5] = phase
+    for k in 0..4 {
+        let base = (1 + k) * STRIDE
+        let ox = lobe_offsets_x[k] * br
+        let oy = lobe_offsets_y[k] * br
+        st[base] = fx + ox
+        st[base + 1] = fy + oy
+        st[base + 2] = 0.0
+        st[base + 3] = 0.0
+        st[base + 4] = lobe_r_mult[k] * br
+        st[base + 5] = ox
+        st[base + 6] = oy
+        st[base + 7] = lobe_lag[k]
     }
 
-    count.to_u32()
+    // Slots 5..9: 5 playful mini-slime droplets.
+    for d in 0..5 {
+        let base = (5 + d) * STRIDE
+        rng = next_rand(rng)
+        let angle = (d.to_f32() / 5.0) * std.f32.TAU + rand_unit(rng) * 0.4
+        rng = next_rand(rng)
+        let dr = br * (0.15 + rand_unit(rng) * 0.07)
+        let orbit_x = fx + std.f32.cos(angle) * br * 1.42
+        let orbit_y = fy - br * 0.35 + std.f32.sin(angle) * br * 0.42
+        st[base] = orbit_x
+        st[base + 1] = orbit_y
+        st[base + 2] = 0.0
+        st[base + 3] = 0.0
+        st[base + 4] = dr
+        st[base + 5] = if d < 2 { 1.0 } else { 0.0 }
+        st[base + 6] = angle
+        st[base + 7] = 0.0
+    }
+
+    ENTITIES.to_u32()
+}
+
+@export("wl_bounce")
+pub fn wl_bounce(mut st: [f32], w: f32, h: f32, px: f32, _py: f32) -> u32 {
+    if st.len() < STATE_LEN {
+        return 0
+    }
+    let wf = std.f32.max(w, 64.0)
+    let hf = std.f32.max(h, 48.0)
+    let br = st[4]
+
+    // Cute jump + horizontal nudge opposite the tap + vertical stretch squish.
+    let push_dir = std.f32.clamp((st[0] - px) / std.f32.max(wf * 0.25, 1.0), -1.0, 1.0)
+    st[2] = st[2] + push_dir * 42.0
+    st[3] = std.f32.min(st[3], 0.0) - hf * 1.18
+    st[5] = -0.22
+    st[6] = -1.65
+    st[7] = 1.65
+
+    // Pop 5 mini-slime droplets into bouncy joyful arcs.
+    let bx = st[0]
+    let by = st[1]
+    let spread_x: [f32; 5] = [-1.15, -0.58, 0.05, 0.62, 1.18]
+    for d in 0..5 {
+        let base = (5 + d) * STRIDE
+        let sx = spread_x[d]
+        st[base] = bx + sx * br * 0.65
+        st[base + 1] = by - br * 0.35
+        st[base + 2] = sx * wf * 0.22 + push_dir * 18.0
+        st[base + 3] = -hf * (0.92 + (d % 2).to_f32() * 0.28)
+        st[base + 5] = 1.0
+        st[base + 7] = 0.0
+    }
+
+    1
 }
 
 @export("wl_step")
 pub fn wl_step(
-    mut blobs: [f32],
-    width: f32,
-    height: f32,
+    mut st: [f32],
+    w: f32,
+    h: f32,
     dt: f32,
     time: f32,
     px: f32,
     py: f32,
     pactive: f32,
+    pdown: f32,
 ) -> u32 {
-    let count = blobs.len() / STRIDE
-    let w = std.f32.max(width, 20.0)
-    let h = std.f32.max(height, 20.0)
-    let step = std.f32.clamp(dt, 0.001, 0.05)
-    let damping = std.f32.clamp(1.0 - step * 1.35, 0.6, 0.992)
-    let pointer_on = pactive > 0.5
-    let pull_r = std.f32.max(std.f32.min(w, h) * 0.95, 50.0)
-    let pull_r2 = pull_r * pull_r
+    if st.len() < STATE_LEN {
+        return 0
+    }
+    let wf = std.f32.max(w, 64.0)
+    let hf = std.f32.max(h, 48.0)
+    let step = std.f32.clamp(dt, 0.001, 0.04)
+    let fy = floor_line(hf)
+    let home_x = wf * 0.5
+    let br = st[4]
+    let rest_y = fy - br * 0.72
+    let gravity = hf * 3.1
 
-    for i in 0..count {
-        let bi = i * STRIDE
-        let xi = blobs[bi]
-        let yi = blobs[bi + 1]
-        let vx = blobs[bi + 2]
-        let vy = blobs[bi + 3]
-        let ri = blobs[bi + 4]
-        let ph = blobs[bi + 5]
+    let bx = st[0]
+    let by = st[1]
+    let vx = st[2]
+    let vy = st[3]
+    let sq = st[5]
+    let sqv = st[6]
+    let happy = std.f32.max(0.0, st[7] - step)
 
-        // Lava-lamp thermal convection: warm rising currents + gentle lateral wander.
-        let buoy = std.f32.sin(time * 0.62 + ph) * 18.0
-        let sway = std.f32.cos(time * 0.46 + ph * 1.37 + yi * 0.05) * 24.0
-        let cx_pull = (w * 0.5 - xi) * 0.04
-        let cy_pull = (h * 0.5 - yi) * 0.07
+    // Spring gently back to center stage.
+    let target_x = home_x + std.f32.sin(time * 0.72) * br * 0.16
+    let ax = (target_x - bx) * 5.6 - vx * 3.1
+    let ay = gravity
 
-        let fx = sway + cx_pull
-        let fy = buoy + cy_pull
+    if pactive > 0.5 {
+        let dx = px - bx
+        let dy = py - by
+        let dist = std.f32.sqrt(dx * dx + dy * dy + 1.0)
+        if pdown > 0.5 {
+            // Dragging gently stretches & moves the slime with a happy ^ ^ face.
+            ax = ax + (dx * 16.0 - vx * 2.5)
+            ay = ay + (dy * 12.0 - gravity * 0.65)
+            happy = std.f32.max(happy, 0.55)
+        } else if dist < br * 2.5 {
+            // Subtle hover lean toward the cursor feels alive and curious.
+            let pull = (1.0 - dist / (br * 2.5)) * 12.0
+            ax = ax + (dx / dist) * pull * 4.5
+            sqv = sqv + (dy / dist) * pull * 0.08 * step
+        }
+    }
 
-        // Balanced pairwise spacing keeps distinct blobs that stretch sticky bridges.
-        for j in 0..count {
-            if j != i {
-                let bj = j * STRIDE
-                let dx = blobs[bj] - xi
-                let dy = blobs[bj + 1] - yi
-                let d2 = dx * dx + dy * dy + 0.5
-                let dist = std.f32.sqrt(d2)
-                let pair_r = ri + blobs[bj + 4]
-                let min_d = pair_r * 1.45
-                let max_d = pair_r * 2.55
-                if dist < min_d {
-                    let push = (min_d - dist) * 4.2 / dist
-                    fx = fx - dx * push
-                    fy = fy - dy * push
-                } else if dist < max_d {
-                    let t = (dist - min_d) / std.f32.max(max_d - min_d, 1.0)
-                    let stick = std.f32.sin(t * std.f32.PI) * 5.2 / dist
-                    fx = fx + dx * stick
-                    fy = fy + dy * stick
+    vx = vx + ax * step
+    vy = vy + ay * step
+    bx = bx + vx * step
+    by = by + vy * step
+
+    // Soft side bounds.
+    let min_x = br * 1.15
+    let max_x = wf - br * 1.15
+    if bx < min_x {
+        bx = min_x
+        vx = std.f32.abs(vx) * 0.55
+        sqv = sqv - 1.2
+    } else if bx > max_x {
+        bx = max_x
+        vx = -std.f32.abs(vx) * 0.55
+        sqv = sqv - 1.2
+    }
+
+    // Floor bounce with signature anime landing squish.
+    let max_y = rest_y
+    if by >= max_y {
+        let impact = vy
+        by = max_y
+        if impact > 14.0 {
+            vy = -impact * 0.34
+            sqv = sqv + std.f32.clamp(impact * 0.026, 0.4, 3.8)
+        } else {
+            vy = 0.0
+        }
+        vx = vx * std.f32.clamp(1.0 - step * 3.8, 0.7, 0.99)
+    }
+    if by < br * 0.65 {
+        by = br * 0.65
+        vy = std.f32.abs(vy) * 0.35
+    }
+
+    // Gentle idle breathing squish + damped spring oscillator.
+    let breath = std.f32.sin(time * 2.35) * 0.048
+    let sq_acc = (breath - sq) * 86.0 - sqv * 7.8
+    sqv = sqv + sq_acc * step
+    sq = std.f32.clamp(sq + sqv * step, -0.34, 0.38)
+
+    st[0] = bx
+    st[1] = by
+    st[2] = vx
+    st[3] = vy
+    st[5] = sq
+    st[6] = sqv
+    st[7] = happy
+
+    // Update 4 lagged soft-body jelly lobes around the squished body.
+    let sx = 1.0 + sq * 0.78
+    let sy = 1.0 - sq * 0.56
+    for k in 0..4 {
+        let base = (1 + k) * STRIDE
+        let tx = bx + st[base + 5] * sx
+        let ty = by + st[base + 6] * sy + (1.0 - sy) * br * 0.58
+        let lag_k = st[base + 7]
+        let lx = st[base]
+        let ly = st[base + 1]
+        let lvx = st[base + 2]
+        let lvy = st[base + 3]
+
+        let lax = (tx - lx) * lag_k - lvx * 11.5
+        let lay = (ty - ly) * lag_k - lvy * 11.5
+        lvx = lvx + lax * step
+        lvy = lvy + lay * step
+        st[base] = lx + lvx * step
+        st[base + 1] = ly + lvy * step
+        st[base + 2] = lvx
+        st[base + 3] = lvy
+    }
+
+    // Update 5 mini-slime droplets: bounce around playfully, then float back into the body.
+    for d in 0..5 {
+        let base = (5 + d) * STRIDE
+        let active = st[base + 5]
+        let dr = st[base + 4]
+        let phase = st[base + 6]
+        let age = st[base + 7] + step
+
+        let dx = st[base]
+        let dy = st[base + 1]
+        let dvx = st[base + 2]
+        let dvy = st[base + 3]
+
+        if active > 0.5 {
+            if age < 2.1 {
+                // Free bouncy arc phase.
+                dvy = dvy + gravity * 0.85 * step
+                dx = dx + dvx * step
+                dy = dy + dvy * step
+
+                let d_floor = fy - dr * 0.85
+                if dy >= d_floor {
+                    dy = d_floor
+                    dvy = -std.f32.abs(dvy) * 0.52
+                    dvx = dvx * 0.82
+                }
+                if dx < dr + 6.0 {
+                    dx = dr + 6.0
+                    dvx = std.f32.abs(dvx) * 0.65
+                } else if dx > wf - dr - 6.0 {
+                    dx = wf - dr - 6.0
+                    dvx = -std.f32.abs(dvx) * 0.65
+                }
+            } else {
+                // Gentle homing pull merges the droplet right back into the slime.
+                let ox = bx + std.f32.cos(time * 1.15 + phase) * br * 1.38
+                let oy = by - br * 0.25 + std.f32.sin(time * 1.55 + phase) * br * 0.34
+                let hdx = ox - dx
+                let hdy = oy - dy
+                dvx = dvx + (hdx * 9.0 - dvx * 4.5) * step
+                dvy = dvy + (hdy * 9.0 - dvy * 4.5) * step
+                dx = dx + dvx * step
+                dy = dy + dvy * step
+                if d >= 2 && age > 4.2 {
+                    active = 0.0
                 }
             }
+        } else {
+            // Subtle orbiting satellite when idle.
+            let tx = bx + std.f32.cos(time * 0.85 + phase) * br * 0.45
+            let ty = by - br * 0.1 + std.f32.sin(time * 1.2 + phase) * br * 0.18
+            dx = lerp(dx, tx, std.f32.clamp(step * 4.0, 0.0, 1.0))
+            dy = lerp(dy, ty, std.f32.clamp(step * 4.0, 0.0, 1.0))
+            dvx = 0.0
+            dvy = 0.0
         }
 
-        // Interactive cursor gravity draws viscous slime tendrils toward the pointer.
-        if pointer_on {
-            let dx = px - xi
-            let dy = py - yi
-            let d2 = dx * dx + dy * dy
-            if d2 > 9.0 && d2 < pull_r2 {
-                let dist = std.f32.sqrt(d2)
-                let falloff = 1.0 - dist / pull_r
-                let inv = 1.0 / dist
-                let ux = dx * inv
-                let uy = dy * inv
-                let mag = falloff * falloff * 115.0
-                let orbit = falloff * 24.0
-                fx = fx + ux * mag - uy * orbit
-                fy = fy + uy * mag + ux * orbit
-            }
-        }
-
-        vx = (vx + fx * step) * damping
-        vy = (vy + fy * step) * damping
-
-        let speed2 = vx * vx + vy * vy
-        let max_speed = 54.0
-        if speed2 > max_speed * max_speed {
-            let scale = max_speed / std.f32.sqrt(speed2)
-            vx = vx * scale
-            vy = vy * scale
-        }
-
-        let nx = xi + vx * step
-        let ny = yi + vy * step
-        let mx = ri * 0.72
-        let my = ri * 0.72
-
-        if nx < mx {
-            nx = mx
-            vx = std.f32.abs(vx) * 0.65
-        } else if nx > w - mx {
-            nx = w - mx
-            vx = -std.f32.abs(vx) * 0.65
-        }
-
-        if ny < my {
-            ny = my
-            vy = std.f32.abs(vy) * 0.65
-        } else if ny > h - my {
-            ny = h - my
-            vy = -std.f32.abs(vy) * 0.65
-        }
-
-        blobs[bi] = nx
-        blobs[bi + 1] = ny
-        blobs[bi + 2] = vx
-        blobs[bi + 3] = vy
+        st[base] = dx
+        st[base + 1] = dy
+        st[base + 2] = dvx
+        st[base + 3] = dvy
+        st[base + 5] = active
+        st[base + 7] = age
     }
 
-    count.to_u32()
-}
-
-@export("wl_pulse")
-pub fn wl_pulse(mut blobs: [f32], px: f32, py: f32, strength: f32) -> u32 {
-    let count = blobs.len() / STRIDE
-    let radius: f32 = 95.0
-    let r2 = radius * radius
-
-    for i in 0..count {
-        let bi = i * STRIDE
-        let dx = blobs[bi] - px
-        let dy = blobs[bi + 1] - py
-        let d2 = dx * dx + dy * dy
-        if d2 < r2 {
-            let dist = std.f32.sqrt(std.f32.max(d2, 4.0))
-            let falloff = 1.0 - dist / radius
-            let inv = 1.0 / dist
-            let ux = dx * inv
-            let uy = dy * inv
-            let push = falloff * strength
-            let twist = falloff * strength * 0.35
-            blobs[bi + 2] = blobs[bi + 2] + ux * push - uy * twist
-            blobs[bi + 3] = blobs[bi + 3] + uy * push + ux * twist
-        }
-    }
-
-    count.to_u32()
+    ENTITIES.to_u32()
 }
 
 @export("wl_render")
 pub fn wl_render(
-    blobs: [f32],
+    st: [f32],
     mut rgba: [u8],
     w: u32,
     h: u32,
@@ -240,9 +387,12 @@ pub fn wl_render(
     pactive: f32,
     is_light: u32,
 ) -> u32 {
+    if st.len() < STATE_LEN {
+        return 0
+    }
     let wu = w.to_u64()
     let hu = h.to_u64()
-    if wu < 2 || hu < 2 {
+    if wu < 4 || hu < 4 {
         return 0
     }
     let total = wu * hu
@@ -250,138 +400,332 @@ pub fn wl_render(
         return 0
     }
 
-    let count = blobs.len() / STRIDE
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let fy = floor_line(hf)
     let light_mode = is_light != 0
-    let cursor_on = pactive > 0.5
-    let cursor_r2: f32 = 92.0
 
-    // Normalized studio light + half-vector for wet, glossy alien gel highlights.
-    let lx: f32 = -0.38
-    let ly: f32 = -0.56
-    let lz: f32 = 0.736
-    let hl_len = std.f32.sqrt(lx * lx + ly * ly + (lz + 1.0) * (lz + 1.0))
-    let hx = lx / hl_len
-    let hy = ly / hl_len
-    let hz = (lz + 1.0) / hl_len
+    let bx = st[0]
+    let by = st[1]
+    let vx = st[2]
+    let br = st[4]
+    let sq = st[5]
+    let happy = st[7]
+
+    let sx = 1.0 + sq * 0.78
+    let sy = 1.0 - sq * 0.56
+    let rest_y = fy - br * 0.72
+    let lift = std.f32.clamp((rest_y - by) / std.f32.max(hf * 0.45, 1.0), 0.0, 1.0)
+
+    // Expression timing: calm Rimuru dashes with periodic blink, happy ^ ^ after click/drag.
+    let blink_mod = time - std.f32.floor(time / 4.2) * 4.2
+    let blinking = blink_mod > 4.04 && happy <= 0.01
+    let is_happy = happy > 0.01
+    let face_tilt = std.f32.clamp(vx / 180.0, -0.18, 0.18)
+    let face_cx = bx + std.f32.clamp(vx * 0.06, -4.0, 4.0)
+    let face_cy = by - br * 0.04 * sy + (1.0 - sy) * br * 0.48
+    let eye_sep = br * 0.34 * sx
+    let eye_hw = br * 0.155
+    let eye_arch = if is_happy { br * 0.14 } else if blinking { 0.0 } else { -br * 0.025 }
+    let eye_thick = std.f32.max(br * 0.062, 1.25)
+
+    // Pure white anime shine oval anchored cleanly to upper-left of the dome.
+    let hl1_x = bx - br * 0.46 * sx
+    let hl1_y = by - br * 0.48 * sy + (1.0 - sy) * br * 0.40
+    let hl2_x = bx - br * 0.66 * sx
+    let hl2_y = by - br * 0.22 * sy + (1.0 - sy) * br * 0.40
+
+    // Preload lobe coordinates & radii for fast inner loop.
+    let l1x = st[8]; let l1y = st[9]; let l1r2 = st[12] * st[12] * 0.72
+    let l2x = st[16]; let l2y = st[17]; let l2r2 = st[20] * st[20] * 0.72
+    let l3x = st[24]; let l3y = st[25]; let l3r2 = st[28] * st[28] * 0.72
+    let l4x = st[32]; let l4y = st[33]; let l4r2 = st[36] * st[36] * 0.72
+
+    // Pointer stretch-tip when hovering near the slime.
+    let cursor_pull = pactive > 0.5 && std.f32.sqrt((px - bx) * (px - bx) + (py - by) * (py - by)) < br * 2.2
+    let tip_x = bx + (px - bx) * 0.55
+    let tip_y = by + (py - by) * 0.55
+
+    // Fixed star coordinates (dark mode) & magicule seeds.
+    let star_x: [f32; 12] = [0.07, 0.16, 0.24, 0.34, 0.42, 0.58, 0.66, 0.74, 0.81, 0.88, 0.94, 0.12]
+    let star_y: [f32; 12] = [0.14, 0.30, 0.11, 0.24, 0.09, 0.13, 0.28, 0.10, 0.22, 0.34, 0.16, 0.48]
+    let mag_x: [f32; 8] = [0.19, 0.29, 0.39, 0.47, 0.61, 0.70, 0.79, 0.86]
+    let mag_s: [f32; 8] = [0.14, 0.21, 0.17, 0.26, 0.19, 0.15, 0.23, 0.16]
+    let mag_p: [f32; 8] = [0.2, 1.4, 2.7, 3.8, 0.9, 4.9, 2.1, 5.5]
+
+    // Palette colors (linear-ish 0..1 sRGB).
+    let out_ink_r: f32 = if light_mode { 0.095 } else { 0.045 }
+    let out_ink_g: f32 = if light_mode { 0.215 } else { 0.130 }
+    let out_ink_b: f32 = if light_mode { 0.395 } else { 0.275 }
+
+    let shadow_w = 1.0 - lift * 0.48
+    let inv_h = 1.0 / std.f32.max(hf, 1.0)
 
     for y in 0..hu {
         let yf = y.to_f32()
+        let yn = yf * inv_h
         let row = y * wu
-        let wy_base = std.f32.sin(yf * 0.088 + time * 0.92)
-        let wx_sin = std.f32.cos(yf * 0.068 - time * 0.74)
+        let is_ground = yf >= fy
+        let horizon_aa = smoothstep(fy - 1.0, fy + 1.0, yf)
 
         for x in 0..wu {
             let xf = x.to_f32()
 
-            // Subtle domain warp gives living, wobbling alien-gel contours.
-            let wx = xf + wy_base * 2.5 + std.f32.cos((xf + yf) * 0.055 - time * 0.61) * 1.15
-            let wy = yf + std.f32.cos(xf * 0.072 - time * 0.85) * 2.3 + wx_sin * 1.05
-
-            let field: f32 = 0.0
-            let gx: f32 = 0.0
-            let gy: f32 = 0.0
-
-            for i in 0..count {
-                let bi = i * STRIDE
-                let bx = blobs[bi]
-                let by = blobs[bi + 1]
-                let br = blobs[bi + 4]
-                let dx = wx - bx
-                let dy = wy - by
-                let denom = dx * dx + dy * dy + 6.0
-                let br2 = br * br
-                let contrib = br2 / denom
-                field = field + contrib
-                let grad_s = (-2.0 * contrib) / denom
-                gx = gx + dx * grad_s
-                gy = gy + dy * grad_s
-            }
-
-            // Small cursor metaball draws a sticky glowing slime tendril while hovering.
-            if cursor_on {
-                let dx = wx - px
-                let dy = wy - py
-                let denom = dx * dx + dy * dy + 7.5
-                let contrib = cursor_r2 / denom
-                field = field + contrib
-                let grad_s = (-2.0 * contrib) / denom
-                gx = gx + dx * grad_s
-                gy = gy + dy * grad_s
-            }
-
-            // Analytic bulging 3D liquid normal from the metaball gradient.
-            let ng_scale: f32 = 24.0
-            let nx_s = gx * ng_scale
-            let ny_s = gy * ng_scale
-            let n_len = std.f32.sqrt(nx_s * nx_s + ny_s * ny_s + 1.0)
-            let snx = nx_s / n_len
-            let sny = ny_s / n_len
-            let snz = 1.0 / n_len
-
-            let inside = smoothstep(0.92, 1.15, field)
-            let halo = smoothstep(0.32, 0.96, field)
-            let core = smoothstep(1.22, 3.10, field)
-            let hot_center = smoothstep(2.45, 4.90, field)
-
-            // Swirling bioluminescent plasma veins inside the viscous mass.
-            let v1 = std.f32.sin(wx * 0.14 - wy * 0.10 + time * 1.15 + std.f32.cos(wy * 0.15 + time * 0.72) * 2.1)
-            let v2 = std.f32.cos(wx * 0.09 + wy * 0.16 - time * 0.92)
-            let vein = std.f32.clamp(0.5 + 0.36 * v1 + 0.20 * v2, 0.0, 1.0)
-            let vein_glow = vein * vein * inside
-
-            let diff = std.f32.max(snx * lx + sny * ly + snz * lz, 0.0)
-            let ndh = std.f32.max(snx * hx + sny * hy + snz * hz, 0.0)
-            let s2 = ndh * ndh
-            let s4 = s2 * s2
-            let s8 = s4 * s4
-            let spec = s8 * s8 * s2
-            let sheen = s4 * 0.20
-
-            let one_minus_nv = 1.0 - std.f32.clamp(snz, 0.0, 1.0)
-            let rim = one_minus_nv * one_minus_nv * inside
-            let meniscus = smoothstep(0.90, 1.04, field) * (1.0 - smoothstep(1.04, 1.24, field))
-
-            let out_r: f32 = 0.0
-            let out_g: f32 = 0.0
-            let out_b: f32 = 0.0
+            // ── 1. Anime Backdrop ──
+            let bg_r: f32 = 0.0
+            let bg_g: f32 = 0.0
+            let bg_b: f32 = 0.0
 
             if light_mode {
-                // Lab specimen parchment void with dark indigo-teal glowing alien gel.
-                let bg_r = 0.915 - halo * 0.11
-                let bg_g = 0.892 - halo * 0.07
-                let bg_b = 0.842 - halo * 0.03
+                // Bright Tensura daytime sky -> pastel horizon -> warm cream ground matching #F2EDE3.
+                let sky_t = std.f32.clamp(yn / 0.77, 0.0, 1.0)
+                let sky_r = lerp(0.58, 0.88, sky_t)
+                let sky_g = lerp(0.82, 0.95, sky_t)
+                let sky_b = lerp(0.98, 0.98, sky_t)
 
-                let gel_r = 0.03 + core * 0.03 + vein_glow * 0.09 + hot_center * 0.24
-                let gel_g = 0.14 + core * 0.34 + vein_glow * 0.26 + hot_center * 0.30
-                let gel_b = 0.20 + core * 0.36 + vein_glow * 0.22 + hot_center * 0.22
-                let shade = 0.68 + diff * 0.34
+                // Soft drifting anime clouds.
+                let c1 = cloud_alpha(xf, yf, wf * 0.20 + std.f32.sin(time * 0.09) * 14.0, hf * 0.28, hf * 0.16)
+                let c2 = cloud_alpha(xf, yf, wf * 0.79 + std.f32.cos(time * 0.07) * 12.0, hf * 0.34, hf * 0.145)
+                let c3 = cloud_alpha(xf, yf, wf * 0.56 + std.f32.sin(time * 0.06 + 1.8) * 10.0, hf * 0.19, hf * 0.11)
+                let cloud = std.f32.clamp(std.f32.max(c1, std.f32.max(c2, c3)), 0.0, 1.0)
 
-                let body_r = gel_r * shade + rim * 0.08 + meniscus * 0.05 + spec * 0.82 + sheen * 0.14
-                let body_g = gel_g * shade + rim * 0.34 + meniscus * 0.22 + spec * 0.86 + sheen * 0.22
-                let body_b = gel_b * shade + rim * 0.38 + meniscus * 0.26 + spec * 0.90 + sheen * 0.26
+                // Subtle cool cloud underside tint for cel-shaded anime feel.
+                let cloud_top = 1.0 - smoothstep(hf * 0.29, hf * 0.36, yf)
+                let cr = lerp(0.89, 0.99, cloud_top)
+                let cg = lerp(0.94, 1.00, cloud_top)
+                let cb = lerp(0.99, 1.00, cloud_top)
 
-                out_r = bg_r * (1.0 - inside) + body_r * inside
-                out_g = bg_g * (1.0 - inside) + body_g * inside
-                out_b = bg_b * (1.0 - inside) + body_b * inside
+                let sr = lerp(sky_r, cr, cloud * 0.94)
+                let sg = lerp(sky_g, cg, cloud * 0.94)
+                let sb = lerp(sky_b, cb, cloud * 0.94)
+
+                let g_t = std.f32.clamp((yf - fy) / std.f32.max(hf - fy, 1.0), 0.0, 1.0)
+                let gr = lerp(0.89, 0.93, g_t)
+                let gg = lerp(0.87, 0.90, g_t)
+                let gb = lerp(0.80, 0.84, g_t)
+
+                bg_r = lerp(sr, gr, horizon_aa)
+                bg_g = lerp(sg, gg, horizon_aa)
+                bg_b = lerp(sb, gb, horizon_aa)
+
+                // Crisp soft anime meadow horizon strip.
+                let grass = 1.0 - smoothstep(0.0, 2.2, std.f32.abs(yf - fy))
+                bg_r = lerp(bg_r, 0.72, grass * 0.40)
+                bg_g = lerp(bg_g, 0.82, grass * 0.40)
+                bg_b = lerp(bg_b, 0.74, grass * 0.40)
             } else {
-                // Deep void -> translucent emerald-indigo gel -> glowing acid-jade veins & cyan rim.
-                let aura_sq = halo * halo
-                let bg_r = 0.034 + aura_sq * 0.018
-                let bg_g = 0.050 + aura_sq * 0.115
-                let bg_b = 0.086 + aura_sq * 0.140
+                // Tempest starry twilight sky + calm dark horizon plane.
+                let sky_t = std.f32.clamp(yn / 0.77, 0.0, 1.0)
+                let sky_r = lerp(0.045, 0.110, sky_t)
+                let sky_g = lerp(0.075, 0.185, sky_t)
+                let sky_b = lerp(0.165, 0.315, sky_t)
 
-                let gel_r = 0.020 + core * 0.035 + vein_glow * 0.085 + hot_center * 0.22
-                let gel_g = 0.095 + core * 0.420 + vein_glow * 0.260 + hot_center * 0.34
-                let gel_b = 0.135 + core * 0.340 + vein_glow * 0.220 + hot_center * 0.30
-                let shade = 0.56 + diff * 0.44
+                let g_t = std.f32.clamp((yf - fy) / std.f32.max(hf - fy, 1.0), 0.0, 1.0)
+                let gr = lerp(0.068, 0.045, g_t)
+                let gg = lerp(0.115, 0.075, g_t)
+                let gb = lerp(0.195, 0.130, g_t)
 
-                let body_r = gel_r * shade + rim * 0.06 + meniscus * 0.08 + spec * 0.72 + sheen * 0.10
-                let body_g = gel_g * shade + rim * 0.44 + meniscus * 0.42 + spec * 0.88 + sheen * 0.22
-                let body_b = gel_b * shade + rim * 0.50 + meniscus * 0.36 + spec * 0.94 + sheen * 0.24
+                bg_r = lerp(sky_r, gr, horizon_aa)
+                bg_g = lerp(sky_g, gg, horizon_aa)
+                bg_b = lerp(sky_b, gb, horizon_aa)
 
-                out_r = bg_r * (1.0 - inside) + body_r * inside
-                out_g = bg_g * (1.0 - inside) + body_g * inside
-                out_b = bg_b * (1.0 - inside) + body_b * inside
+                // Subtle horizon glow line.
+                let hline = 1.0 - smoothstep(0.0, 2.0, std.f32.abs(yf - fy))
+                bg_r = bg_r + hline * 0.04
+                bg_g = bg_g + hline * 0.10
+                bg_b = bg_b + hline * 0.16
+
+                // Twinkling tiny anime stars in the sky.
+                if !is_ground {
+                    for s in 0..12 {
+                        let stx = star_x[s] * wf
+                        let sty = star_y[s] * hf
+                        let dx = xf - stx
+                        let dy = yf - sty
+                        let d2 = dx * dx + dy * dy
+                        if d2 < 9.0 {
+                            let twinkle = 0.45 + 0.55 * std.f32.sin(time * (1.8 + (s % 3).to_f32() * 0.65) + s.to_f32() * 1.9)
+                            let glow = (1.0 - smoothstep(0.2, 2.4, std.f32.sqrt(d2))) * twinkle
+                            bg_r = bg_r + glow * 0.65
+                            bg_g = bg_g + glow * 0.85
+                            bg_b = bg_b + glow * 1.0
+                        }
+                    }
+                }
+            }
+
+            // Soft ground shadow / aqua bounce glow directly under the slime.
+            if is_ground || yf > fy - 3.0 {
+                let sh_rx = br * (1.06 * sx) * shadow_w
+                let sh_ry = hf * 0.068 * shadow_w
+                let sdx = (xf - bx) / std.f32.max(sh_rx, 1.0)
+                let sdy = (yf - (fy + hf * 0.032)) / std.f32.max(sh_ry, 1.0)
+                let sd = sdx * sdx + sdy * sdy
+                let sh_mask = (1.0 - smoothstep(0.55, 1.08, sd)) * horizon_aa
+                if light_mode {
+                    bg_r = lerp(bg_r, 0.44, sh_mask * 0.34)
+                    bg_g = lerp(bg_g, 0.55, sh_mask * 0.34)
+                    bg_b = lerp(bg_b, 0.64, sh_mask * 0.34)
+                } else {
+                    // Ground reflects a gentle translucent aqua rim beneath the glowing slime.
+                    bg_r = lerp(bg_r, 0.03, sh_mask * 0.42) + sh_mask * 0.04
+                    bg_g = lerp(bg_g, 0.06, sh_mask * 0.20) + sh_mask * 0.16
+                    bg_b = lerp(bg_b, 0.11, sh_mask * 0.12) + sh_mask * 0.24
+                }
+            }
+
+            // ── 2. Slime Metaball Silhouette & Soft Dome Field ──
+            // Squished sitting dome: slightly wider along the bottom like Rimuru.
+            let y_rel = (yf - by) / std.f32.max(br * sy, 1.0)
+            let bottom_flare = if y_rel > 0.0 { 1.0 + std.f32.clamp(y_rel, 0.0, 0.9) * 0.22 } else { 1.0 }
+            let ddx = (xf - bx) / std.f32.max(br * sx * bottom_flare, 1.0)
+            let ddy = (yf - (by + (1.0 - sy) * br * 0.52)) / std.f32.max(br * sy, 1.0)
+            // Flatten bottom curve gently so the slime sits comfortably on the ground plane.
+            let body_dist2 = ddx * ddx + ddy * ddy * (if ddy > 0.35 { 1.48 } else { 1.0 })
+            let field: f32 = 1.0 / (body_dist2 + 0.06)
+
+            // 4 lagged soft-body jelly lobes for smooth plump anime squish & wobble.
+            let f1dx = xf - l1x; let f1dy = yf - l1y
+            field = field + l1r2 / (f1dx * f1dx + f1dy * f1dy + 135.0)
+            let f2dx = xf - l2x; let f2dy = yf - l2y
+            field = field + l2r2 / (f2dx * f2dx + f2dy * f2dy + 135.0)
+            let f3dx = xf - l3x; let f3dy = yf - l3y
+            field = field + l3r2 / (f3dx * f3dx + f3dy * f3dy + 135.0)
+            let f4dx = xf - l4x; let f4dy = yf - l4y
+            field = field + l4r2 / (f4dx * f4dx + f4dy * f4dy + 135.0)
+
+            // Pointer pull tip stretches a cute sticky jelly nub toward the cursor.
+            if cursor_pull {
+                let tdx = xf - tip_x
+                let tdy = yf - tip_y
+                let tip_r2 = br * br * 0.095
+                field = field + tip_r2 / (tdx * tdx + tdy * tdy + 26.0)
+            }
+
+            // 5 mini-slime droplets.
+            for d in 0..5 {
+                let base = (5 + d) * STRIDE
+                if st[base + 5] > 0.5 {
+                    let dr = st[base + 4]
+                    let mdx = xf - st[base]
+                    let mdy = yf - st[base + 1]
+                    field = field + (dr * dr) / (mdx * mdx + mdy * mdy + 2.5)
+                }
+            }
+
+            // ── 3. Crisp Japanese Anime Cel Shading ──
+            let threshold: f32 = 1.18
+            let outline_mask = smoothstep(threshold - 0.14, threshold - 0.06, field)
+            let fill_mask = smoothstep(threshold + 0.04, threshold + 0.12, field)
+
+            let out_r = bg_r
+            let out_g = bg_g
+            let out_b = bg_b
+
+            if outline_mask > 0.005 {
+                // Iconic Tensura / Rimuru translucent sky-aqua base.
+                let slime_r: f32 = 0.28
+                let slime_g: f32 = 0.78
+                let slime_b: f32 = 0.99
+
+                // Curved radial crescent cel-shadow wrapping naturally around lower-right belly.
+                let lit_dx = (xf - (bx - br * 0.28 * sx)) / std.f32.max(br * sx, 1.0)
+                let lit_dy = (yf - (by - br * 0.42 * sy)) / std.f32.max(br * sy, 1.0)
+                let lit_dist = std.f32.sqrt(lit_dx * lit_dx + lit_dy * lit_dy)
+                let cel_band = smoothstep(0.92, 0.99, lit_dist)
+                slime_r = lerp(slime_r, 0.11, cel_band)
+                slime_g = lerp(slime_g, 0.50, cel_band)
+                slime_b = lerp(slime_b, 0.85, cel_band)
+
+                // Soft inner aqua rim/subsurface glow hugging the lower inside contour (anime jelly transparency!).
+                let edge_band = (1.0 - smoothstep(threshold + 0.10, threshold + 0.55, field)) * smoothstep(threshold + 0.02, threshold + 0.12, field)
+                let lower_bias = smoothstep(-0.15, 0.55, (yf - by) / std.f32.max(br, 1.0))
+                let sss = edge_band * (0.28 + lower_bias * 0.72)
+                slime_r = lerp(slime_r, 0.62, sss * 0.75)
+                slime_g = lerp(slime_g, 0.95, sss * 0.82)
+                slime_b = lerp(slime_b, 1.00, sss * 0.85)
+
+                // Slight jelly translucency lets a hint of the backdrop breathe through the center.
+                let jelly_t = if light_mode { 0.88 } else { 0.91 }
+                slime_r = lerp(bg_r, slime_r, jelly_t)
+                slime_g = lerp(bg_g, slime_g, jelly_t)
+                slime_b = lerp(bg_b, slime_b, jelly_t)
+
+                // Rosy anime cheek blush when happy/bouncing/dragging.
+                if is_happy {
+                    let bl_alpha = std.f32.clamp(happy * 0.75, 0.0, 0.55)
+                    let lx_b = (xf - (face_cx - eye_sep * 1.48)) / (br * 0.19)
+                    let ly_b = (yf - (face_cy + br * 0.18)) / (br * 0.11)
+                    let rx_b = (xf - (face_cx + eye_sep * 1.48)) / (br * 0.19)
+                    let ry_b = (yf - (face_cy + br * 0.18)) / (br * 0.11)
+                    let blush = 1.0 - smoothstep(0.45, 1.05, std.f32.min(lx_b * lx_b + ly_b * ly_b, rx_b * rx_b + ry_b * ry_b))
+                    slime_r = lerp(slime_r, 1.00, blush * bl_alpha)
+                    slime_g = lerp(slime_g, 0.52, blush * bl_alpha)
+                    slime_b = lerp(slime_b, 0.70, blush * bl_alpha)
+                }
+
+                // Razor-crisp pure-white anime oval gloss highlights (upper-left curve).
+                let hdx1 = (xf - hl1_x) / std.f32.max(br * 0.23, 1.0)
+                let hdy1 = (yf - hl1_y) / std.f32.max(br * 0.11, 1.0)
+                let rot1_x = hdx1 * 0.80 - hdy1 * 0.60
+                let rot1_y = hdx1 * 0.60 + hdy1 * 0.80
+                let hl1 = 1.0 - smoothstep(0.84, 0.98, rot1_x * rot1_x + rot1_y * rot1_y)
+
+                let hdx2 = (xf - hl2_x) / std.f32.max(br * 0.08, 1.0)
+                let hdy2 = (yf - hl2_y) / std.f32.max(br * 0.08, 1.0)
+                let hl2 = 1.0 - smoothstep(0.80, 0.96, hdx2 * hdx2 + hdy2 * hdy2)
+
+                let shine = std.f32.max(hl1 * 0.94, hl2 * 0.86)
+                slime_r = lerp(slime_r, 1.0, shine)
+                slime_g = lerp(slime_g, 1.0, shine)
+                slime_b = lerp(slime_b, 1.0, shine)
+
+                // Iconic sleek Rimuru anime eye lines (`—  —` calm, `^  ^` happy).
+                let left_ex = face_cx - eye_sep
+                let right_ex = face_cx + eye_sep
+                let left_ey = face_cy - eye_sep * face_tilt
+                let right_ey = face_cy + eye_sep * face_tilt
+                let d_eye = std.f32.min(
+                    eye_dist(xf, yf, left_ex, left_ey, eye_hw, eye_arch),
+                    eye_dist(xf, yf, right_ex, right_ey, eye_hw, eye_arch),
+                )
+                let eye_mask = 1.0 - smoothstep(eye_thick - 0.45, eye_thick + 0.45, d_eye)
+                slime_r = lerp(slime_r, out_ink_r, eye_mask * 0.96)
+                slime_g = lerp(slime_g, out_ink_g, eye_mask * 0.96)
+                slime_b = lerp(slime_b, out_ink_b, eye_mask * 0.96)
+
+                // Composite crisp outline + cel fill cleanly over backdrop.
+                let col_r = lerp(out_ink_r, slime_r, fill_mask)
+                let col_g = lerp(out_ink_g, slime_g, fill_mask)
+                let col_b = lerp(out_ink_b, slime_b, fill_mask)
+                out_r = lerp(bg_r, col_r, outline_mask)
+                out_g = lerp(bg_g, col_g, outline_mask)
+                out_b = lerp(bg_b, col_b, outline_mask)
+            }
+
+            // ── 4. Floating Anime Magicule Sparkles (4-point diamond stars) ──
+            for m in 0..8 {
+                let raw_y = 1.0 - (time * mag_s[m] + mag_p[m] * 0.17)
+                let frac_y = raw_y - std.f32.floor(raw_y)
+                let my = frac_y * hf * 0.88 + hf * 0.04
+                let mx = mag_x[m] * wf + std.f32.sin(time * 1.1 + mag_p[m]) * 9.0
+                let adx = std.f32.abs(xf - mx)
+                let ady = std.f32.abs(yf - my)
+                if adx < 5.5 && ady < 5.5 {
+                    let diamond = (adx + ady) * 0.55 + std.f32.min(adx, ady) * 1.15
+                    let pulse = 0.55 + 0.45 * std.f32.sin(time * 3.1 + mag_p[m])
+                    let sp = (1.0 - smoothstep(0.6, 2.8, diamond)) * pulse
+                    if light_mode {
+                        out_r = lerp(out_r, 1.0, sp * 0.85)
+                        out_g = lerp(out_g, 0.98, sp * 0.85)
+                        out_b = lerp(out_b, 0.86, sp * 0.75)
+                    } else {
+                        let is_gold = (m % 3) == 0
+                        out_r = out_r + sp * (if is_gold { 0.95 } else { 0.62 })
+                        out_g = out_g + sp * (if is_gold { 0.86 } else { 0.94 })
+                        out_b = out_b + sp * (if is_gold { 0.48 } else { 1.00 })
+                    }
+                }
             }
 
             let out_idx = (row + x) * 4
@@ -395,51 +739,45 @@ pub fn wl_render(
     total.to_u32()
 }
 
-test "stride matches blob layout" {
-    assert wl_blob_stride() == 6
+test "state length matches entity slots" {
+    assert wl_state_len() == 80
 }
 
-test "init seeds finite bounded blobs" {
-    let blobs = Vec.filled<f32>(12 * 6, 0.0)
-    assert wl_init(mut blobs, 220.0, 92.0, 99) == 12
-    for i in 0..12 {
-        let bi = i * 6
-        assert std.f32.is_finite(blobs[bi]) && blobs[bi] > 0.0 && blobs[bi] < 220.0
-        assert std.f32.is_finite(blobs[bi + 1]) && blobs[bi + 1] > 0.0 && blobs[bi + 1] < 92.0
-        assert blobs[bi + 4] > 0.0
+test "init seeds finite slime body lobes and droplets" {
+    let st = Vec.filled<f32>(80, 0.0)
+    assert wl_init(mut st, 340.0, 135.0, 42) == 10
+    assert st[0] > 100.0 && st[0] < 240.0
+    assert st[4] > 20.0
+    for i in 0..80 {
+        assert std.f32.is_finite(st[i])
     }
 }
 
-test "step and pulse move blobs without NaN" {
-    let blobs = Vec.filled<f32>(10 * 6, 0.0)
-    assert wl_init(mut blobs, 200.0, 90.0, 17) == 10
-    let x0 = blobs[0]
-    let y0 = blobs[1]
-    assert wl_pulse(mut blobs, x0 + 6.0, y0, 35.0) == 10
-    for f in 0..12 {
-        assert wl_step(mut blobs, 200.0, 90.0, 0.016, f.to_f32() * 0.016, 100.0, 45.0, 1.0) == 10
+test "bounce hops slime sets happy timer and launches droplets" {
+    let st = Vec.filled<f32>(80, 0.0)
+    assert wl_init(mut st, 340.0, 135.0, 7) == 10
+    assert wl_bounce(mut st, 340.0, 135.0, 170.0, 80.0) == 1
+    assert st[3] < -50.0
+    assert st[7] > 1.0
+    assert st[5 * 8 + 5] == 1.0
+    for f in 0..20 {
+        assert wl_step(mut st, 340.0, 135.0, 0.016, f.to_f32() * 0.016, 170.0, 70.0, 1.0, 0.0) == 10
     }
-    assert blobs[0] != x0 || blobs[1] != y0
-    for k in 0..(10 * 6) {
-        assert std.f32.is_finite(blobs[k])
+    for i in 0..80 {
+        assert std.f32.is_finite(st[i])
     }
 }
 
-test "render produces opaque glowing metaball pixels in both themes" {
-    let blobs = Vec.filled<f32>(6 * 6, 0.0)
-    let rgba = Vec.filled<u8>(24 * 12 * 4, 0)
-    assert wl_init(mut blobs, 24.0, 12.0, 5) == 6
-    assert wl_render(blobs, mut rgba, 24, 12, 0.4, 12.0, 6.0, 1.0, 0) == 24 * 12
+test "render outputs opaque varied anime frames in light and dark modes" {
+    let st = Vec.filled<f32>(80, 0.0)
+    let rgba = Vec.filled<u8>(64 * 32 * 4, 0)
+    assert wl_init(mut st, 64.0, 32.0, 13) == 10
+    assert wl_render(st, mut rgba, 64, 32, 0.5, 32.0, 16.0, 0.0, 0) == 64 * 32
     assert rgba[3] == 255
-    let min_g = rgba[1]
-    let max_g = rgba[1]
-    for i in 0..(24 * 12) {
-        let g = rgba[i * 4 + 1]
-        if g < min_g { min_g = g }
-        if g > max_g { max_g = g }
-    }
-    assert max_g > min_g
+    let dark_sky_r = rgba[0]
+    assert rgba[(18 * 64 + 32) * 4 + 2] > dark_sky_r
 
-    assert wl_render(blobs, mut rgba, 24, 12, 0.4, 12.0, 6.0, 1.0, 1) == 24 * 12
+    assert wl_render(st, mut rgba, 64, 32, 0.5, 32.0, 16.0, 0.0, 1) == 64 * 32
     assert rgba[3] == 255
+    assert rgba[0] > dark_sky_r
 }

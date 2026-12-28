@@ -8,11 +8,10 @@
   var ctx = canvas.getContext('2d');
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var SIM_W = 220;
-  var SIM_H = 92;
+  var SIM_W = 340;
+  var SIM_H = 135;
   var CELL_COUNT = SIM_W * SIM_H;
   var RGBA_LEN = CELL_COUNT * 4;
-  var BLOB_COUNT = 16;
 
   var offscreen = document.createElement('canvas');
   offscreen.width = SIM_W;
@@ -21,12 +20,11 @@
   var imageData = offCtx.createImageData(SIM_W, SIM_H);
 
   var exports = null;
-  var stride = 6;
-  var blobLen = BLOB_COUNT * stride;
-  var blobsPtr = 0;
+  var stateLen = 80;
+  var statePtr = 0;
   var rgbaPtr = 0;
 
-  var width = 660;
+  var width = 680;
   var height = 270;
   var simTime = 0;
   var seed = 20261228;
@@ -38,7 +36,7 @@
   var fpsFrames = 0;
   var displayFps = 0;
 
-  var pointer = { x: SIM_W * 0.5, y: SIM_H * 0.5, active: false };
+  var pointer = { x: SIM_W * 0.5, y: SIM_H * 0.5, active: false, down: false };
 
   function isLightTheme() {
     return document.documentElement.getAttribute('data-theme') === 'light';
@@ -54,7 +52,7 @@
 
   function resize() {
     var rect = canvas.getBoundingClientRect();
-    var nextW = Math.max(240, Math.round(rect.width || 660));
+    var nextW = Math.max(240, Math.round(rect.width || 680));
     var nextH = Math.max(180, Math.round(rect.height || 270));
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -73,8 +71,8 @@
   function render() {
     if (!exports) return;
     exports.wl_render(
-      blobsPtr,
-      blobLen,
+      statePtr,
+      stateLen,
       rgbaPtr,
       RGBA_LEN,
       SIM_W,
@@ -95,15 +93,16 @@
 
   function stepOnce(dt) {
     exports.wl_step(
-      blobsPtr,
-      blobLen,
+      statePtr,
+      stateLen,
       SIM_W,
       SIM_H,
       dt,
       simTime,
       pointer.x,
       pointer.y,
-      pointer.active ? 1.0 : 0.0
+      pointer.active ? 1.0 : 0.0,
+      pointer.down ? 1.0 : 0.0
     );
   }
 
@@ -120,7 +119,7 @@
       return;
     }
     if (!lastTs) lastTs = ts;
-    var dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    var dt = Math.min(0.04, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
     simTime += dt;
 
@@ -149,18 +148,27 @@
 
   canvas.addEventListener('pointermove', function (ev) {
     updatePointer(ev);
-    if (!running && exports) render();
+    if (!running && exports) {
+      stepOnce(0.016);
+      render();
+    }
   });
 
   canvas.addEventListener('pointerleave', function () {
     pointer.active = false;
+    pointer.down = false;
     if (!running && exports) render();
+  });
+
+  canvas.addEventListener('pointerup', function () {
+    pointer.down = false;
   });
 
   canvas.addEventListener('pointerdown', function (ev) {
     if (!exports) return;
     updatePointer(ev);
-    exports.wl_pulse(blobsPtr, blobLen, pointer.x, pointer.y, 44.0);
+    pointer.down = true;
+    exports.wl_bounce(statePtr, stateLen, SIM_W, SIM_H, pointer.x, pointer.y);
     if (!running) {
       stepOnce(0.032);
       render();
@@ -184,11 +192,7 @@
     if (!exports) return;
     seed = (seed + 104729) >>> 0;
     simTime = 0;
-    exports.wl_init(blobsPtr, blobLen, SIM_W, SIM_H, seed);
-    for (var i = 0; i < 8; i++) {
-      simTime += 0.025;
-      stepOnce(0.025);
-    }
+    exports.wl_init(statePtr, stateLen, SIM_W, SIM_H, seed);
     render();
   });
 
@@ -232,20 +236,14 @@
         if (typeof exports.__wasm_call_ctors === 'function') {
           exports.__wasm_call_ctors();
         }
-        stride = exports.wl_blob_stride() >>> 0;
-        blobLen = BLOB_COUNT * stride;
-        blobsPtr = exports.blood_alloc(blobLen * 4, 16) >>> 0;
+        stateLen = exports.wl_state_len() >>> 0;
+        statePtr = exports.blood_alloc(stateLen * 4, 16) >>> 0;
         rgbaPtr = exports.blood_alloc(RGBA_LEN, 16) >>> 0;
-        if (!blobsPtr || !rgbaPtr) {
+        if (!statePtr || !rgbaPtr) {
           throw new Error('alloc failed');
         }
 
-        exports.wl_init(blobsPtr, blobLen, SIM_W, SIM_H, seed);
-        // Warm initial frames so slime bridges already form organically on first paint.
-        for (var i = 0; i < 12; i++) {
-          simTime += 0.025;
-          stepOnce(0.025);
-        }
+        exports.wl_init(statePtr, stateLen, SIM_W, SIM_H, seed);
         resize();
         updateStatus();
         if (running) startLoop();
