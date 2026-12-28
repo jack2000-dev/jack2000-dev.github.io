@@ -1,0 +1,229 @@
+namespace wasm_lab
+
+// Particle layout in the flat f32 buffer: [x, y, vx, vy, energy].
+const STRIDE: u64 = 5
+
+@export("wl_stride")
+pub fn wl_stride() -> u32 {
+    STRIDE.to_u32()
+}
+
+@overflow(wrap)
+priv fn next_rand(state: u32) -> u32 {
+    let x = if state == 0 { 0x9e3779b9 } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    x
+}
+
+priv fn rand_unit(state: u32) -> f32 {
+    (state & 0x00ffffff).to_f32() / 16777216.0
+}
+
+priv fn wrap_coord(v: f32, max_v: f32) -> f32 {
+    if max_v <= 0.0 {
+        return 0.0
+    }
+    let out = v
+    if out < 0.0 {
+        out = out + max_v
+    }
+    if out >= max_v {
+        out = out - max_v
+    }
+    if out < 0.0 || out >= max_v {
+        return max_v * 0.5
+    }
+    out
+}
+
+@export("wl_init")
+pub fn wl_init(mut buf: [f32], width: f32, height: f32, seed: u32) -> u32 {
+    let count = buf.len() / STRIDE
+    let w = std.f32.max(width, 1.0)
+    let h = std.f32.max(height, 1.0)
+    let rng = if seed == 0 { 2463534242 } else { seed }
+
+    for i in 0..count {
+        let base = i * STRIDE
+        rng = next_rand(rng)
+        let x = rand_unit(rng) * w
+        rng = next_rand(rng)
+        let y = rand_unit(rng) * h
+        rng = next_rand(rng)
+        let angle = rand_unit(rng) * std.f32.TAU
+        rng = next_rand(rng)
+        let speed = 10.0 + rand_unit(rng) * 18.0
+        rng = next_rand(rng)
+        let energy = rand_unit(rng) * 0.4
+
+        buf[base] = x
+        buf[base + 1] = y
+        buf[base + 2] = std.f32.cos(angle) * speed
+        buf[base + 3] = std.f32.sin(angle) * speed
+        buf[base + 4] = energy
+    }
+
+    count.to_u32()
+}
+
+@export("wl_step")
+pub fn wl_step(
+    mut buf: [f32],
+    width: f32,
+    height: f32,
+    dt: f32,
+    time: f32,
+    px: f32,
+    py: f32,
+    pactive: f32,
+) -> u32 {
+    let count = buf.len() / STRIDE
+    let w = std.f32.max(width, 1.0)
+    let h = std.f32.max(height, 1.0)
+    let step = std.f32.clamp(dt, 0.001, 0.05)
+    let damping = std.f32.clamp(1.0 - step * 1.45, 0.5, 0.995)
+    let pointer_on = pactive > 0.5
+    let influence_r = 175.0
+    let influence_r2 = influence_r * influence_r
+
+    for i in 0..count {
+        let base = i * STRIDE
+        let x = buf[base]
+        let y = buf[base + 1]
+        let vx = buf[base + 2]
+        let vy = buf[base + 3]
+        let energy = buf[base + 4]
+
+        // Normalized coordinates produce a smooth, scale-invariant curl-like flow.
+        let nx = x / w
+        let ny = y / h
+        let wave_a = std.f32.sin(ny * 5.2 + time * 0.34)
+        let wave_b = std.f32.cos(nx * 4.7 - time * 0.27)
+        let wave_c = std.f32.sin((nx + ny) * 3.8 + time * 0.19)
+        let angle = (wave_a + wave_b) * 1.95 + wave_c * 1.15
+
+        let fx = std.f32.cos(angle) * 52.0
+        let fy = std.f32.sin(angle) * 52.0
+        let boost = 0.0
+
+        if pointer_on {
+            let dx = px - x
+            let dy = py - y
+            let d2 = dx * dx + dy * dy
+            if d2 > 4.0 && d2 < influence_r2 {
+                let dist = std.f32.sqrt(d2)
+                let falloff = 1.0 - dist / influence_r
+                let inv = 1.0 / dist
+                let ux = dx * inv
+                let uy = dy * inv
+                // Gentle radial pull combined with tangential orbital swirl.
+                let pull = falloff * falloff * 140.0
+                let swirl = falloff * 115.0
+                fx = fx + ux * pull - uy * swirl
+                fy = fy + uy * pull + ux * swirl
+                boost = falloff
+            }
+        }
+
+        vx = (vx + fx * step) * damping
+        vy = (vy + fy * step) * damping
+
+        // Clamp speed to keep the field calm and readable.
+        let speed2 = vx * vx + vy * vy
+        let max_speed = 115.0
+        if speed2 > max_speed * max_speed {
+            let scale = max_speed / std.f32.sqrt(speed2)
+            vx = vx * scale
+            vy = vy * scale
+        }
+
+        let speed = std.f32.sqrt(vx * vx + vy * vy)
+        let target_energy = std.f32.clamp(speed / 90.0 + boost * 0.65, 0.0, 1.0)
+        energy = energy + (target_energy - energy) * std.f32.clamp(step * 4.0, 0.0, 1.0)
+
+        buf[base] = wrap_coord(x + vx * step, w)
+        buf[base + 1] = wrap_coord(y + vy * step, h)
+        buf[base + 2] = vx
+        buf[base + 3] = vy
+        buf[base + 4] = energy
+    }
+
+    count.to_u32()
+}
+
+@export("wl_impulse")
+pub fn wl_impulse(mut buf: [f32], px: f32, py: f32, radius: f32, strength: f32) -> u32 {
+    let count = buf.len() / STRIDE
+    let r = std.f32.max(radius, 1.0)
+    let r2 = r * r
+
+    for i in 0..count {
+        let base = i * STRIDE
+        let x = buf[base]
+        let y = buf[base + 1]
+        let dx = x - px
+        let dy = y - py
+        let d2 = dx * dx + dy * dy
+        if d2 > 1.0 && d2 < r2 {
+            let dist = std.f32.sqrt(d2)
+            let falloff = 1.0 - dist / r
+            let inv = 1.0 / dist
+            let ux = dx * inv
+            let uy = dy * inv
+            let push = falloff * strength
+            let twist = falloff * strength * 0.45
+            buf[base + 2] = buf[base + 2] + ux * push - uy * twist
+            buf[base + 3] = buf[base + 3] + uy * push + ux * twist
+            buf[base + 4] = std.f32.clamp(buf[base + 4] + falloff * 0.85, 0.0, 1.0)
+        }
+    }
+
+    count.to_u32()
+}
+
+test "stride matches particle layout" {
+    assert wl_stride() == 5
+}
+
+test "init seeds finite bounded particles" {
+    let buf: Vec<f32> = Vec.filled<f32>(50, 0.0)
+    let n = wl_init(mut buf, 640.0, 320.0, 42)
+    assert n == 10
+    for i in 0..10 {
+        let x = buf[i * 5]
+        let y = buf[i * 5 + 1]
+        let e = buf[i * 5 + 4]
+        assert !std.f32.is_nan(x) && x >= 0.0 && x < 640.0
+        assert !std.f32.is_nan(y) && y >= 0.0 && y < 320.0
+        assert e >= 0.0 && e <= 1.0
+    }
+}
+
+test "step advances state without NaN" {
+    let buf: Vec<f32> = Vec.filled<f32>(25, 0.0)
+    assert wl_init(mut buf, 400.0, 200.0, 7) == 5
+    let x0 = buf[0]
+    let y0 = buf[1]
+    for f in 0..12 {
+        let t = f.to_f32() * 0.016
+        assert wl_step(mut buf, 400.0, 200.0, 0.016, t, 200.0, 100.0, 1.0) == 5
+    }
+    assert buf[0] != x0 || buf[1] != y0
+    for k in 0..25 {
+        assert std.f32.is_finite(buf[k])
+    }
+}
+
+test "impulse pushes nearby particles" {
+    let buf: Vec<f32> = Vec.filled<f32>(10, 0.0)
+    // Particle 0 near impulse, particle 1 far away.
+    buf[0] = 120.0
+    buf[1] = 100.0
+    buf[5] = 500.0
+    buf[6] = 500.0
+    assert wl_impulse(mut buf, 100.0, 100.0, 180.0, 80.0) == 2
+    assert buf[2] > 0.0
+    assert buf[7] == 0.0
+}
