@@ -4,7 +4,7 @@ Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featu
 
 ## Visual Lab
 
-The hero visual is an animated topographic contour map powered by an exact Marching-Squares engine written in pure safe [Blood](https://github.com/anomalyco/blood) (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~15.7 KB raw / ~5.2 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the elevation grid and segment buffers in Wasm linear memory via `blood_alloc` and strokes the extracted contours as crisp Retina hairlines on HTML Canvas.
+The hero visual is an interactive Japanese sumi-e ink simulation powered by an incompressible 2D Stable Fluids solver (with vorticity confinement, semi-Lagrangian advection, and Gauss-Seidel pressure projection) written in pure safe [Blood](https://github.com/anomalyco/blood) (`wasm-lab/lib.blood`) and compiled to `assets/visual.wasm` (~16.9 KB raw / ~7.4 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the 9-plane fluid buffer and RGBA output in Wasm linear memory via `blood_alloc` and draws each smoothed frame onto HTML Canvas.
 
 ### Rebuild `assets/visual.wasm`
 

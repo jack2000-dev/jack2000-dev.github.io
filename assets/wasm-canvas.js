@@ -8,23 +8,28 @@
   var ctx = canvas.getContext('2d');
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var COLS = 84;
-  var ROWS = 34;
-  var GRID_N = COLS * ROWS;
-  var MAX_SEGS = 12000;
-  var PULSE_LEN = 20;
+  var SIM_W = 216;
+  var SIM_H = 90;
+  var CELL_COUNT = SIM_W * SIM_H;
+  var RGBA_LEN = CELL_COUNT * 4;
+
+  var offscreen = document.createElement('canvas');
+  offscreen.width = SIM_W;
+  offscreen.height = SIM_H;
+  var offCtx = offscreen.getContext('2d');
+  var imageData = offCtx.createImageData(SIM_W, SIM_H);
 
   var exports = null;
-  var levelCount = 11;
-  var pulsesPtr = 0;
-  var fieldPtr = 0;
-  var segsPtr = 0;
-  var countsPtr = 0;
+  var stateLen = 0;
+  var statePtr = 0;
+  var rgbaPtr = 0;
 
   var width = 680;
   var height = 270;
   var simTime = 0;
   var seed = 20261228;
+  var nextAmbientAt = 3.2;
+  var ambientIdx = 0;
 
   var running = !reducedMotion;
   var rafId = 0;
@@ -33,7 +38,7 @@
   var fpsFrames = 0;
   var displayFps = 0;
 
-  var pointer = { x: 340, y: 135, active: false };
+  var lastPointer = null;
 
   function isLightTheme() {
     return document.documentElement.getAttribute('data-theme') === 'light';
@@ -56,133 +61,70 @@
     canvas.width = Math.round(nextW * dpr);
     canvas.height = Math.round(nextH * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     width = nextW;
     height = nextH;
 
-    if (exports) computeAndRender(0);
+    if (exports) render();
   }
 
-  function drawBackdrop(light) {
-    ctx.fillStyle = light ? '#ece5d8' : '#0f1521';
-    ctx.fillRect(0, 0, width, height);
-
-    // Subtle archival survey crosshair ticks
-    var step = 68;
-    var arm = 3.5;
-    ctx.strokeStyle = light ? 'rgba(36, 41, 47, 0.11)' : 'rgba(139, 148, 158, 0.13)';
-    ctx.lineWidth = 0.85;
-    ctx.beginPath();
-    for (var gx = step * 0.5; gx < width; gx += step) {
-      for (var gy = step * 0.5; gy < height; gy += step) {
-        var x = Math.round(gx) + 0.5;
-        var y = Math.round(gy) + 0.5;
-        ctx.moveTo(x - arm, y);
-        ctx.lineTo(x + arm, y);
-        ctx.moveTo(x, y - arm);
-        ctx.lineTo(x, y + arm);
-      }
-    }
-    ctx.stroke();
-
-    // Soft ambient radial glow beneath pointer when sculpting
-    if (pointer.active) {
-      var glow = ctx.createRadialGradient(pointer.x, pointer.y, 4, pointer.x, pointer.y, 130);
-      if (light) {
-        glow.addColorStop(0, 'rgba(9, 105, 218, 0.08)');
-        glow.addColorStop(1, 'rgba(9, 105, 218, 0)');
-      } else {
-        glow.addColorStop(0, 'rgba(121, 192, 255, 0.10)');
-        glow.addColorStop(1, 'rgba(121, 192, 255, 0)');
-      }
-      ctx.fillStyle = glow;
-      ctx.fillRect(0, 0, width, height);
-    }
-  }
-
-  function computeAndRender(dt) {
+  function render() {
     if (!exports) return;
-    exports.wl_contours(
-      pulsesPtr,
-      PULSE_LEN,
-      fieldPtr,
-      GRID_N,
-      segsPtr,
-      MAX_SEGS * 4,
-      countsPtr,
-      levelCount,
-      COLS,
-      ROWS,
-      width,
-      height,
-      dt,
-      simTime,
-      pointer.x,
-      pointer.y,
-      pointer.active ? 1.0 : 0.0
+    exports.wl_render(statePtr, stateLen, rgbaPtr, RGBA_LEN, SIM_W, SIM_H, isLightTheme() ? 1 : 0);
+    var src = new Uint8ClampedArray(exports.memory.buffer, rgbaPtr, RGBA_LEN);
+    imageData.data.set(src);
+    offCtx.putImageData(imageData, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(offscreen, 0, 0, width, height);
+  }
+
+  function toGrid(ev) {
+    var rect = canvas.getBoundingClientRect();
+    return {
+      x: ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * SIM_W,
+      y: ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * SIM_H
+    };
+  }
+
+  function dropInkBloom(gx, gy) {
+    if (!exports) return;
+    // Drop a rich sumi-e core plus 4 opposing vortex kicks so it blooms like ink in water
+    exports.wl_splat(statePtr, stateLen, SIM_W, SIM_H, gx, gy, 0, 0, 12, 1.45, 0.95);
+    for (var k = 0; k < 4; k++) {
+      var ang = (k / 4) * Math.PI * 2 + simTime * 0.7;
+      var ox = Math.cos(ang) * 5.0;
+      var oy = Math.sin(ang) * 5.0;
+      var fx = Math.cos(ang) * 20.0 - Math.sin(ang) * 14.0;
+      var fy = Math.sin(ang) * 20.0 + Math.cos(ang) * 14.0;
+      var a = k % 2 === 0 ? 0.95 : 0.25;
+      var b = k % 2 === 0 ? 0.30 : 1.05;
+      exports.wl_splat(statePtr, stateLen, SIM_W, SIM_H, gx + ox, gy + oy, fx, fy, 7.5, a, b);
+    }
+  }
+
+  function injectAmbientPlume() {
+    ambientIdx += 1;
+    var side = ambientIdx % 2 === 0;
+    var gx = side ? SIM_W * 0.16 : SIM_W * 0.84;
+    var gy = SIM_H * (0.28 + 0.44 * (0.5 + 0.5 * Math.sin(ambientIdx * 2.1)));
+    var fx = side ? 26.0 : -26.0;
+    var fy = Math.cos(ambientIdx * 1.7) * 14.0;
+    exports.wl_splat(
+      statePtr,
+      stateLen,
+      SIM_W,
+      SIM_H,
+      gx,
+      gy,
+      fx,
+      fy,
+      11.0,
+      side ? 1.1 : 0.45,
+      side ? 0.4 : 1.15
     );
-
-    var segs = new Float32Array(exports.memory.buffer, segsPtr, MAX_SEGS * 4);
-    var counts = new Uint32Array(exports.memory.buffer, countsPtr, levelCount);
-    var light = isLightTheme();
-
-    drawBackdrop(light);
-
-    ctx.lineCap = 'round';
-    var offset = 0;
-
-    for (var lv = 0; lv < levelCount; lv++) {
-      var n = counts[lv];
-      if (n > 0) {
-        var isMajor = lv % 3 === 0;
-        var isSummit = lv >= levelCount - 2;
-
-        if (light) {
-          if (isSummit) {
-            ctx.strokeStyle = 'rgba(9, 105, 218, 0.88)';
-            ctx.lineWidth = 1.5;
-          } else if (isMajor) {
-            ctx.strokeStyle = 'rgba(9, 105, 218, 0.56)';
-            ctx.lineWidth = 1.25;
-          } else {
-            ctx.strokeStyle = 'rgba(48, 64, 84, 0.24)';
-            ctx.lineWidth = 0.85;
-          }
-        } else {
-          if (isSummit) {
-            ctx.strokeStyle = 'rgba(165, 224, 255, 0.92)';
-            ctx.lineWidth = 1.5;
-          } else if (isMajor) {
-            ctx.strokeStyle = 'rgba(121, 192, 255, 0.66)';
-            ctx.lineWidth = 1.25;
-          } else {
-            ctx.strokeStyle = 'rgba(121, 192, 255, 0.22)';
-            ctx.lineWidth = 0.85;
-          }
-        }
-
-        ctx.beginPath();
-        for (var i = 0; i < n; i++) {
-          var b = (offset + i) * 4;
-          ctx.moveTo(segs[b], segs[b + 1]);
-          ctx.lineTo(segs[b + 2], segs[b + 3]);
-        }
-        ctx.stroke();
-        offset += n;
-      }
-    }
-
-    // Crisp minimal pointer reticle when hovering
-    if (pointer.active) {
-      ctx.strokeStyle = light ? 'rgba(9, 105, 218, 0.55)' : 'rgba(165, 224, 255, 0.55)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(pointer.x - 6, pointer.y);
-      ctx.lineTo(pointer.x + 6, pointer.y);
-      ctx.moveTo(pointer.x, pointer.y - 6);
-      ctx.lineTo(pointer.x, pointer.y + 6);
-      ctx.stroke();
-    }
   }
 
   function frame(ts) {
@@ -191,11 +133,17 @@
       return;
     }
     if (!lastTs) lastTs = ts;
-    var dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    var dt = Math.min(0.032, Math.max(0.004, (ts - lastTs) / 1000));
     lastTs = ts;
     simTime += dt;
 
-    computeAndRender(dt);
+    if (simTime >= nextAmbientAt) {
+      injectAmbientPlume();
+      nextAmbientAt = simTime + 3.4;
+    }
+
+    exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, dt, simTime);
+    render();
 
     fpsAccum += dt;
     fpsFrames += 1;
@@ -217,34 +165,58 @@
     updateStatus();
   }
 
-  function updatePointer(ev) {
-    var rect = canvas.getBoundingClientRect();
-    pointer.x = ev.clientX - rect.left;
-    pointer.y = ev.clientY - rect.top;
-    pointer.active = true;
-  }
-
   canvas.addEventListener('pointermove', function (ev) {
-    updatePointer(ev);
-    if (!running && exports) computeAndRender(0);
+    if (!exports) return;
+    var pos = toGrid(ev);
+    if (lastPointer) {
+      var dx = pos.x - lastPointer.x;
+      var dy = pos.y - lastPointer.y;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 0.25) {
+        var steps = Math.max(1, Math.min(5, Math.ceil(dist / 3.0)));
+        var wave = 0.5 + 0.5 * Math.sin(simTime * 1.4);
+        var amtA = (0.35 + wave * 0.45) / steps;
+        var amtB = (0.35 + (1 - wave) * 0.45) / steps;
+        var fx = Math.max(-34, Math.min(34, dx * 4.8));
+        var fy = Math.max(-34, Math.min(34, dy * 4.8));
+        for (var s = 1; s <= steps; s++) {
+          var t = s / steps;
+          exports.wl_splat(
+            statePtr,
+            stateLen,
+            SIM_W,
+            SIM_H,
+            lastPointer.x + dx * t,
+            lastPointer.y + dy * t,
+            fx,
+            fy,
+            7.2,
+            amtA,
+            amtB
+          );
+        }
+      }
+    }
+    lastPointer = pos;
+    if (!running) {
+      exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.016, simTime);
+      render();
+    }
   });
 
   canvas.addEventListener('pointerleave', function () {
-    pointer.active = false;
-    if (!running && exports) computeAndRender(0);
+    lastPointer = null;
   });
 
   canvas.addEventListener('pointerdown', function (ev) {
     if (!exports) return;
-    updatePointer(ev);
-    exports.wl_pulse(
-      pulsesPtr,
-      PULSE_LEN,
-      pointer.x / Math.max(width, 1),
-      pointer.y / Math.max(height, 1),
-      0.95
-    );
-    if (!running) computeAndRender(0.08);
+    var pos = toGrid(ev);
+    lastPointer = pos;
+    dropInkBloom(pos.x, pos.y);
+    if (!running) {
+      exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.02, simTime);
+      render();
+    }
   });
 
   toggleBtn.addEventListener('click', function () {
@@ -264,8 +236,12 @@
     if (!exports) return;
     seed = (seed + 104729) >>> 0;
     simTime = 0;
-    exports.wl_init(pulsesPtr, PULSE_LEN, seed);
-    computeAndRender(0);
+    nextAmbientAt = 3.2;
+    exports.wl_init(statePtr, stateLen, SIM_W, SIM_H, seed);
+    for (var i = 0; i < 16; i++) {
+      exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.02, i * 0.02);
+    }
+    render();
   });
 
   document.addEventListener('visibilitychange', function () {
@@ -278,7 +254,7 @@
   });
 
   window.addEventListener('themechange', function () {
-    if (exports) computeAndRender(0);
+    if (exports) render();
   });
 
   var resizeTimer = 0;
@@ -308,16 +284,16 @@
         if (typeof exports.__wasm_call_ctors === 'function') {
           exports.__wasm_call_ctors();
         }
-        levelCount = exports.wl_level_count() >>> 0;
-        pulsesPtr = exports.blood_alloc(PULSE_LEN * 4, 16) >>> 0;
-        fieldPtr = exports.blood_alloc(GRID_N * 4, 16) >>> 0;
-        segsPtr = exports.blood_alloc(MAX_SEGS * 16, 16) >>> 0;
-        countsPtr = exports.blood_alloc(levelCount * 4, 16) >>> 0;
-        if (!pulsesPtr || !fieldPtr || !segsPtr || !countsPtr) {
-          throw new Error('alloc failed');
-        }
+        stateLen = exports.wl_state_len(SIM_W, SIM_H) >>> 0;
+        statePtr = exports.blood_alloc(stateLen * 4, 16) >>> 0;
+        rgbaPtr = exports.blood_alloc(RGBA_LEN, 16) >>> 0;
+        if (!statePtr || !rgbaPtr) throw new Error('alloc failed');
 
-        exports.wl_init(pulsesPtr, PULSE_LEN, seed);
+        exports.wl_init(statePtr, stateLen, SIM_W, SIM_H, seed);
+        // Warm initial frames so curling sumi-e ink plumes bloom immediately on load
+        for (var i = 0; i < 18; i++) {
+          exports.wl_step(statePtr, stateLen, SIM_W, SIM_H, 0.02, i * 0.02);
+        }
         resize();
         updateStatus();
         if (running) startLoop();
