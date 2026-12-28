@@ -8,14 +8,22 @@
   var ctx = canvas.getContext('2d');
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var COLS = 44;
+  var COLS = 84;
   var ROWS = 22;
-  var VERT_COUNT = COLS * ROWS;
-  var PULSE_LEN = 20;
+  var CELL_COUNT = COLS * ROWS;
+
+  var GLYPH_MAP = {
+    1: '✦',
+    2: '·',
+    3: '●'
+  };
 
   var exports = null;
-  var pulsesPtr = 0;
-  var outPtr = 0;
+  var snowLen = 364;
+  var snowPtr = 0;
+  var charsPtr = 0;
+  var stylesPtr = 0;
+  var glowPtr = 0;
 
   var width = 680;
   var height = 270;
@@ -29,7 +37,7 @@
   var fpsFrames = 0;
   var displayFps = 0;
 
-  var pointer = { x: 340, y: 135, active: false };
+  var pointer = { x: COLS * 0.5, y: ROWS * 0.5, active: false };
 
   function isLightTheme() {
     return document.documentElement.getAttribute('data-theme') === 'light';
@@ -59,17 +67,65 @@
     if (exports) computeAndRender(0);
   }
 
+  function colorFor(style, gNorm, light) {
+    if (light) {
+      // Crisp archival risograph winter card on warm paper (#ece5d8)
+      switch (style) {
+        case 1:  return { col: 'rgba(110, 128, 152, ' + (0.28 + gNorm * 0.42).toFixed(2) + ')', glow: 0 };
+        case 2:  return { col: '#1c5940', glow: 0 };
+        case 3:  return { col: '#287a58', glow: 0 };
+        case 4:  return { col: '#5a8f7a', glow: 0 };
+        case 5:  return { col: '#7a4f30', glow: 0 };
+        case 6:  return { col: '#c27a00', glow: 6 };
+        case 7:  return { col: '#b87400', glow: 4 * gNorm };
+        case 8:  return { col: '#c42b38', glow: 4 * gNorm };
+        case 9:  return { col: '#0969da', glow: 4 * gNorm };
+        case 10: return { col: '#1a7f37', glow: 4 * gNorm };
+        case 11: return { col: 'rgba(92, 114, 140, 0.42)', glow: 0 };
+        case 12: return { col: 'rgba(72, 102, 138, 0.68)', glow: 0 };
+        case 13: return { col: 'rgba(54, 86, 128, 0.88)', glow: 0 };
+        case 14: return { col: 'rgba(110, 126, 145, ' + (0.45 + gNorm * 0.35).toFixed(2) + ')', glow: 0 };
+        case 15: return { col: '#b87400', glow: 0 };
+        case 16: return { col: '#b82532', glow: 0 };
+        default: return { col: '#24292f', glow: 0 };
+      }
+    }
+
+    // Cozy glowing winter midnight terminal (#0b111c)
+    switch (style) {
+      case 1:  return { col: 'rgba(195, 224, 255, ' + (0.28 + gNorm * 0.65).toFixed(2) + ')', glow: gNorm > 0.65 ? 5 : 0 };
+      case 2:  return { col: '#1f5c43', glow: 0 };
+      case 3:  return { col: '#2f8a63', glow: 0 };
+      case 4:  return { col: 'rgba(130, 214, 182, ' + (0.62 + gNorm * 0.35).toFixed(2) + ')', glow: gNorm > 0.8 ? 4 : 0 };
+      case 5:  return { col: '#946746', glow: 0 };
+      case 6:  return { col: '#ffe27a', glow: 14 };
+      case 7:  return { col: 'rgba(255, 214, 102, ' + (0.55 + gNorm * 0.45).toFixed(2) + ')', glow: 11 * gNorm };
+      case 8:  return { col: 'rgba(255, 104, 122, ' + (0.55 + gNorm * 0.45).toFixed(2) + ')', glow: 11 * gNorm };
+      case 9:  return { col: 'rgba(104, 224, 255, ' + (0.55 + gNorm * 0.45).toFixed(2) + ')', glow: 11 * gNorm };
+      case 10: return { col: 'rgba(104, 245, 168, ' + (0.55 + gNorm * 0.45).toFixed(2) + ')', glow: 11 * gNorm };
+      case 11: return { col: 'rgba(185, 212, 242, 0.34)', glow: 0 };
+      case 12: return { col: 'rgba(215, 232, 252, 0.62)', glow: 0 };
+      case 13: return { col: 'rgba(242, 248, 255, 0.92)', glow: 4 };
+      case 14: return { col: 'rgba(195, 220, 248, ' + (0.42 + gNorm * 0.42).toFixed(2) + ')', glow: 0 };
+      case 15: return { col: '#f5cb5c', glow: 4 };
+      case 16: return { col: '#e85d6c', glow: 4 };
+      default: return { col: '#e6edf3', glow: 0 };
+    }
+  }
+
   function computeAndRender(dt) {
     if (!exports) return;
-    exports.wl_project(
-      pulsesPtr,
-      PULSE_LEN,
-      outPtr,
-      VERT_COUNT * 4,
+    exports.wl_frame(
+      snowPtr,
+      snowLen,
+      charsPtr,
+      CELL_COUNT,
+      stylesPtr,
+      CELL_COUNT,
+      glowPtr,
+      CELL_COUNT,
       COLS,
       ROWS,
-      width,
-      height,
       dt,
       simTime,
       pointer.x,
@@ -77,89 +133,103 @@
       pointer.active ? 1.0 : 0.0
     );
 
-    var verts = new Float32Array(exports.memory.buffer, outPtr, VERT_COUNT * 4);
+    var chars = new Uint8Array(exports.memory.buffer, charsPtr, CELL_COUNT);
+    var styles = new Uint8Array(exports.memory.buffer, stylesPtr, CELL_COUNT);
+    var glow = new Uint8Array(exports.memory.buffer, glowPtr, CELL_COUNT);
     var light = isLightTheme();
-    var bgHex = light ? '#ece5d8' : '#0e1420';
 
-    // Clean backdrop with a whisper-soft horizon glow
-    ctx.fillStyle = bgHex;
+    // Backdrop
+    ctx.fillStyle = light ? '#ece5d8' : '#0b111c';
     ctx.fillRect(0, 0, width, height);
 
-    var haze = ctx.createRadialGradient(
-      width * 0.5, height * 0.34, 12,
-      width * 0.5, height * 0.34, width * 0.55
-    );
-    if (light) {
-      haze.addColorStop(0, 'rgba(9, 105, 218, 0.075)');
-      haze.addColorStop(1, 'rgba(9, 105, 218, 0)');
+    // Subtle atmospheric halos behind the star topper and tree core
+    if (!light) {
+      var starHalo = ctx.createRadialGradient(
+        width * 0.5, height * 0.14, 4,
+        width * 0.5, height * 0.14, height * 0.34
+      );
+      starHalo.addColorStop(0, 'rgba(255, 224, 118, 0.22)');
+      starHalo.addColorStop(1, 'rgba(255, 224, 118, 0)');
+      ctx.fillStyle = starHalo;
+      ctx.fillRect(0, 0, width, height);
+
+      var treeHalo = ctx.createRadialGradient(
+        width * 0.5, height * 0.56, 12,
+        width * 0.5, height * 0.56, height * 0.58
+      );
+      treeHalo.addColorStop(0, 'rgba(56, 168, 120, 0.16)');
+      treeHalo.addColorStop(1, 'rgba(56, 168, 120, 0)');
+      ctx.fillStyle = treeHalo;
+      ctx.fillRect(0, 0, width, height);
     } else {
-      haze.addColorStop(0, 'rgba(88, 166, 255, 0.14)');
-      haze.addColorStop(1, 'rgba(88, 166, 255, 0)');
+      var paperHalo = ctx.createRadialGradient(
+        width * 0.5, height * 0.45, 16,
+        width * 0.5, height * 0.45, height * 0.65
+      );
+      paperHalo.addColorStop(0, 'rgba(255, 250, 238, 0.45)');
+      paperHalo.addColorStop(1, 'rgba(255, 250, 238, 0)');
+      ctx.fillStyle = paperHalo;
+      ctx.fillRect(0, 0, width, height);
     }
-    ctx.fillStyle = haze;
-    ctx.fillRect(0, 0, width, height);
 
-    // Draw ribbons back-to-front with solid occlusion fills for crisp 3D depth
-    for (var r = 0; r < ROWS; r++) {
-      var rowBase = r * COLS;
-      var depth = verts[rowBase * 4 + 2];
+    // Auto-fit crisp monospace grid inside viewport with clean padding
+    var padX = 12;
+    var padY = 8;
+    var availW = Math.max(200, width - padX * 2);
+    var availH = Math.max(160, height - padY * 2);
+    var cellH = availH / ROWS;
+    var cellW = availW / COLS;
+    var fontSize = Math.min(cellH * 0.94, cellW / 0.61);
+    var gridW = cellW * COLS;
+    var gridH = cellH * ROWS;
+    var startX = (width - gridW) * 0.5;
+    var startY = (height - gridH) * 0.5;
 
-      // 1. Trace smooth quadratic curve across the row
-      ctx.beginPath();
-      var x0 = verts[rowBase * 4];
-      var y0 = verts[rowBase * 4 + 1];
-      ctx.moveTo(x0, y0);
-      for (var c = 1; c < COLS - 1; c++) {
-        var b = (rowBase + c) * 4;
-        var bn = (rowBase + c + 1) * 4;
-        var mx = (verts[b] + verts[bn]) * 0.5;
-        var my = (verts[b + 1] + verts[bn + 1]) * 0.5;
-        ctx.quadraticCurveTo(verts[b], verts[b + 1], mx, my);
-      }
-      var lastB = (rowBase + COLS - 1) * 4;
-      ctx.lineTo(verts[lastB], verts[lastB + 1]);
+    ctx.font = '500 ' + fontSize.toFixed(1) + 'px "JetBrains Mono", ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
 
-      // 2. Occlude hidden background waves cleanly below the ridge
-      ctx.save();
-      ctx.lineTo(verts[lastB] + 8, height + 4);
-      ctx.lineTo(x0 - 8, height + 4);
-      ctx.closePath();
-      ctx.fillStyle = bgHex;
-      ctx.fill();
-      ctx.restore();
+    // Draw non-glowing glyphs first, then glowing star/ornament pass for razor clarity
+    ctx.shadowBlur = 0;
+    for (var y = 0; y < ROWS; y++) {
+      var py = startY + (y + 0.5) * cellH;
+      var row = y * COLS;
+      for (var x = 0; x < COLS; x++) {
+        var idx = row + x;
+        var chCode = chars[idx];
+        if (chCode === 32 || chCode === 0) continue;
+        var st = styles[idx];
+        var gNorm = glow[idx] / 255;
+        var spec = colorFor(st, gNorm, light);
+        if (spec.glow > 0.5) continue;
 
-      // 3. Crisp perspective ribbon line
-      var lineAlpha = 0.14 + depth * 0.62;
-      ctx.strokeStyle = light
-        ? 'rgba(28, 72, 128, ' + (lineAlpha * 0.85).toFixed(3) + ')'
-        : 'rgba(121, 192, 255, ' + lineAlpha.toFixed(3) + ')';
-      ctx.lineWidth = 0.72 + depth * 0.62;
-      ctx.stroke();
-
-      // 4. Crisp dot-matrix intersection nodes brightening on wave crests
-      for (var d = 0; d < COLS; d++) {
-        var db = (rowBase + d) * 4;
-        var vx = verts[db];
-        var vy = verts[db + 1];
-        var elev = verts[db + 3];
-        var crest = Math.max(0, elev);
-        var rad = 0.72 + depth * 0.78 + crest * 0.62;
-        var dotAlpha = Math.min(1, 0.20 + depth * 0.58 + crest * 0.38);
-
-        if (light) {
-          ctx.fillStyle = crest > 0.28
-            ? 'rgba(9, 105, 218, ' + dotAlpha.toFixed(3) + ')'
-            : 'rgba(42, 58, 78, ' + (dotAlpha * 0.78).toFixed(3) + ')';
-        } else {
-          ctx.fillStyle = crest > 0.28
-            ? 'rgba(182, 232, 255, ' + dotAlpha.toFixed(3) + ')'
-            : 'rgba(121, 192, 255, ' + (dotAlpha * 0.76).toFixed(3) + ')';
-        }
-        ctx.beginPath();
-        ctx.arc(vx, vy, rad, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillStyle = spec.col;
+        var glyph = GLYPH_MAP[chCode] || String.fromCharCode(chCode);
+        ctx.fillText(glyph, startX + (x + 0.5) * cellW, py);
       }
     }
+
+    // Selective bloom pass for topper star, ornaments, gifts, and foreground flakes
+    for (var gy = 0; gy < ROWS; gy++) {
+      var gpy = startY + (gy + 0.5) * cellH;
+      var grow = gy * COLS;
+      for (var gx = 0; gx < COLS; gx++) {
+        var gidx = grow + gx;
+        var gCode = chars[gidx];
+        if (gCode === 32 || gCode === 0) continue;
+        var gst = styles[gidx];
+        var gg = glow[gidx] / 255;
+        var gspec = colorFor(gst, gg, light);
+        if (gspec.glow <= 0.5) continue;
+
+        ctx.shadowColor = gspec.col;
+        ctx.shadowBlur = gspec.glow;
+        ctx.fillStyle = gspec.col;
+        var gGlyph = GLYPH_MAP[gCode] || String.fromCharCode(gCode);
+        ctx.fillText(gGlyph, startX + (gx + 0.5) * cellW, gpy);
+      }
+    }
+    ctx.shadowBlur = 0;
   }
 
   function frame(ts) {
@@ -194,30 +264,33 @@
     updateStatus();
   }
 
-  function updatePointer(ev) {
+  function toGrid(ev) {
     var rect = canvas.getBoundingClientRect();
-    pointer.x = ev.clientX - rect.left;
-    pointer.y = ev.clientY - rect.top;
-    pointer.active = true;
+    return {
+      x: ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * COLS,
+      y: ((ev.clientY - rect.top) / Math.max(rect.height, 1)) * ROWS
+    };
   }
 
   canvas.addEventListener('pointermove', function (ev) {
-    updatePointer(ev);
-    if (!running && exports) computeAndRender(0);
+    var pos = toGrid(ev);
+    pointer.x = pos.x;
+    pointer.y = pos.y;
+    pointer.active = true;
   });
 
   canvas.addEventListener('pointerleave', function () {
     pointer.active = false;
-    if (!running && exports) computeAndRender(0);
   });
 
   canvas.addEventListener('pointerdown', function (ev) {
     if (!exports) return;
-    updatePointer(ev);
-    var ux = (pointer.x / Math.max(width, 1)) * 2 - 1;
-    var uz = (pointer.y / Math.max(height, 1)) * 2 - 1;
-    exports.wl_pulse(pulsesPtr, PULSE_LEN, ux, uz, 1.0);
-    if (!running) computeAndRender(0.08);
+    var pos = toGrid(ev);
+    pointer.x = pos.x;
+    pointer.y = pos.y;
+    pointer.active = true;
+    exports.wl_burst(snowPtr, snowLen, COLS, ROWS, pos.x, pos.y);
+    if (!running) computeAndRender(0.04);
   });
 
   toggleBtn.addEventListener('click', function () {
@@ -237,7 +310,7 @@
     if (!exports) return;
     seed = (seed + 104729) >>> 0;
     simTime = 0;
-    exports.wl_init(pulsesPtr, PULSE_LEN, seed);
+    exports.wl_init(snowPtr, snowLen, COLS, ROWS, seed);
     computeAndRender(0);
   });
 
@@ -281,11 +354,16 @@
         if (typeof exports.__wasm_call_ctors === 'function') {
           exports.__wasm_call_ctors();
         }
-        pulsesPtr = exports.blood_alloc(PULSE_LEN * 4, 16) >>> 0;
-        outPtr = exports.blood_alloc(VERT_COUNT * 16, 16) >>> 0;
-        if (!pulsesPtr || !outPtr) throw new Error('alloc failed');
+        snowLen = exports.wl_snow_len() >>> 0;
+        snowPtr = exports.blood_alloc(snowLen * 4, 16) >>> 0;
+        charsPtr = exports.blood_alloc(CELL_COUNT, 16) >>> 0;
+        stylesPtr = exports.blood_alloc(CELL_COUNT, 16) >>> 0;
+        glowPtr = exports.blood_alloc(CELL_COUNT, 16) >>> 0;
+        if (!snowPtr || !charsPtr || !stylesPtr || !glowPtr) {
+          throw new Error('alloc failed');
+        }
 
-        exports.wl_init(pulsesPtr, PULSE_LEN, seed);
+        exports.wl_init(snowPtr, snowLen, COLS, ROWS, seed);
         resize();
         updateStatus();
         if (running) startLoop();

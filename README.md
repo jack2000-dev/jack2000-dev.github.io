@@ -4,7 +4,7 @@ Personal portfolio for [jack2000-dev](https://github.com/jack2000-dev) — featu
 
 ## Visual Lab
 
-The hero visual is a minimalist 3D perspective wave ribbon and dot-matrix terrain projected back-to-front by a pure safe [Blood](https://github.com/anomalyco/blood) → WebAssembly engine (`wasm-lab/lib.blood`, compiled to `assets/visual.wasm` — ~9.7 KB raw / ~4.0 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the ripple and vertex buffers in Wasm linear memory via `blood_alloc` and renders occluded Retina vector ribbons with elevation-reactive intersection dots on HTML Canvas.
+The hero visual is an interactive glowing ASCII pixel-art Christmas tree under falling parallax snow, simulated by a pure safe [Blood](https://github.com/anomalyco/blood) → WebAssembly engine (`wasm-lab/lib.blood`, compiled to `assets/visual.wasm` — ~16.4 KB raw / ~6.1 KB gzipped). JavaScript (`assets/wasm-canvas.js`) allocates the character, style, glow, and snow buffers in Wasm linear memory via `blood_alloc` and renders crisp `JetBrains Mono` glyphs with selective bloom onto HTML Canvas.
 
 ### Rebuild `assets/visual.wasm`
 

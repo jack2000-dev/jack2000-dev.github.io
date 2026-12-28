@@ -1,14 +1,36 @@
 namespace wasm_lab
 
-// Minimalist 3D perspective wave ribbon & dot-matrix terrain in pure safe Blood.
-// Projects a grid of undulating waves back-to-front into [sx, sy, depth, elev] quads.
+// Glowing ASCII pixel-art Christmas tree under falling parallax snow.
+// Pure safe Blood — outputs char, style, and glow u8 grids for Retina terminal rendering.
 //
-// `pulses` layout (20 f32s):
-//   0..15  4 expanding click ripple slots x [ux, uz, age, strength]
-//   16..19 4 wave phase offsets seeded by wl_init
+// `snow` layout (364 f32s):
+//   0..3    Header: [wind, shimmer_timer, seed_phase, burst_energy]
+//   4..363  72 snowflakes x 5 [x, y, vx, vy, layer]
+//
+// Special glyph codes in `chars`:
+//   1 = '✦' (topper star)
+//   2 = '·' (soft dot)
+//   3 = '●' (round ornament bulb)
+//   32..126 = standard ASCII
+//
+// Style IDs in `styles`:
+//   0 empty, 1 sky star, 2 pine dark, 3 pine mid, 4 pine frosted,
+//   5 trunk wood, 6 topper gold, 7 ornament gold, 8 ornament crimson,
+//   9 ornament ice cyan, 10 ornament emerald, 11 snow far, 12 snow mid,
+//   13 snow near, 14 ground snowdrift, 15 gift gold, 16 gift crimson
 
-const PULSE_COUNT: u64 = 4
-const PULSE_LEN: u64 = 20
+const FLAKE_COUNT: u64 = 72
+const FLAKE_OFFSET: u64 = 4
+const SNOW_LEN: u64 = 364
+
+const G_STAR: u8 = 1
+const G_DOT: u8 = 2
+const G_BULB: u8 = 3
+
+@export("wl_snow_len")
+pub fn wl_snow_len() -> u32 {
+    SNOW_LEN.to_u32()
+}
 
 @overflow(wrap)
 priv fn next_rand(state: u32) -> u32 {
@@ -23,221 +45,394 @@ priv fn rand_unit(state: u32) -> f32 {
     (state & 0x00ffffff).to_f32() / 16777216.0
 }
 
-@export("wl_init")
-pub fn wl_init(mut pulses: [f32], seed: u32) -> u32 {
-    if pulses.len() < PULSE_LEN {
-        return 0
-    }
-    let rng = if seed == 0 { 20261228 } else { seed }
-
-    for i in 0..16 {
-        pulses[i] = 0.0
-    }
-    for k in 0..4 {
-        rng = next_rand(rng)
-        pulses[16 + k] = rand_unit(rng) * std.f32.TAU
-    }
-
-    PULSE_COUNT.to_u32()
+priv fn to_byte(v: f32) -> u8 {
+    let clamped = std.f32.clamp(v, 0.0, 255.0)
+    (clamped + 0.5).to_u8()
 }
 
-@export("wl_pulse")
-pub fn wl_pulse(mut pulses: [f32], ux: f32, uz: f32, strength: f32) -> u32 {
-    if pulses.len() < PULSE_LEN {
+@overflow(wrap)
+priv fn cell_hash(x: u64, y: u64, salt: u32) -> u32 {
+    let h = (x.to_u32() * 374761393) ^ (y.to_u32() * 668265263) ^ (salt * 1442695041)
+    h = (h ^ (h >> 13)) * 1274126177
+    h ^ (h >> 16)
+}
+
+priv fn put_cell(
+    mut chars: [u8],
+    mut styles: [u8],
+    mut glow: [u8],
+    wu: u64,
+    hu: u64,
+    x: u64,
+    y: u64,
+    ch: u8,
+    st: u8,
+    gl: u8,
+) {
+    if x < wu && y < hu {
+        let idx = y * wu + x
+        chars[idx] = ch
+        styles[idx] = st
+        glow[idx] = gl
+    }
+}
+
+@export("wl_init")
+pub fn wl_init(mut snow: [f32], cols: u32, rows: u32, seed: u32) -> u32 {
+    if snow.len() < SNOW_LEN {
         return 0
     }
+    let wf = std.f32.max(cols.to_f32(), 16.0)
+    let hf = std.f32.max(rows.to_f32(), 12.0)
+    let rng = if seed == 0 { 20261228 } else { seed }
 
-    let slot: u64 = 0
-    let oldest_age: f32 = -1.0
-    let found_idle = false
+    snow[0] = 1.4
+    snow[1] = 1.2
+    rng = next_rand(rng)
+    snow[2] = rand_unit(rng) * std.f32.TAU
+    snow[3] = 0.0
 
-    for i in 0..PULSE_COUNT {
-        let base = i * 4
-        let str_v = pulses[base + 3]
-        let age = pulses[base + 2]
-        if str_v <= 0.001 && !found_idle {
-            slot = i
-            found_idle = true
-        } else if !found_idle && age > oldest_age {
-            oldest_age = age
-            slot = i
-        }
+    for i in 0..FLAKE_COUNT {
+        let b = FLAKE_OFFSET + i * 5
+        rng = next_rand(rng)
+        let fx = rand_unit(rng) * wf
+        rng = next_rand(rng)
+        let fy = rand_unit(rng) * hf
+        rng = next_rand(rng)
+        let layer_pick = rand_unit(rng)
+        let layer: f32 = if layer_pick < 0.48 { 0.0 } else if layer_pick < 0.82 { 1.0 } else { 2.0 }
+        let vy = 1.8 + layer * 1.45 + rand_unit(next_rand(rng)) * 0.9
+        rng = next_rand(rng)
+        let vx = (rand_unit(rng) - 0.5) * 1.6
+
+        snow[b] = fx
+        snow[b + 1] = fy
+        snow[b + 2] = vx
+        snow[b + 3] = vy
+        snow[b + 4] = layer
     }
 
-    let b = slot * 4
-    pulses[b] = std.f32.clamp(ux, -1.0, 1.0)
-    pulses[b + 1] = std.f32.clamp(uz, -1.0, 1.0)
-    pulses[b + 2] = 0.0
-    pulses[b + 3] = std.f32.clamp(strength, 0.05, 1.5)
+    FLAKE_COUNT.to_u32()
+}
+
+@export("wl_burst")
+pub fn wl_burst(mut snow: [f32], cols: u32, rows: u32, gx: f32, gy: f32) -> u32 {
+    if snow.len() < SNOW_LEN {
+        return 0
+    }
+    let wf = std.f32.max(cols.to_f32(), 16.0)
+    let hf = std.f32.max(rows.to_f32(), 12.0)
+
+    // Trigger a golden sparkle cascade down the tree and a cheerful snow flurry
+    snow[1] = 2.6
+    snow[3] = 1.0
+
+    for i in 0..FLAKE_COUNT {
+        let b = FLAKE_OFFSET + i * 5
+        let dx = snow[b] - gx
+        let dy = snow[b + 1] - gy
+        let dist = std.f32.sqrt(dx * dx + dy * dy + 1.0)
+        let falloff = std.f32.max(0.0, 1.0 - dist / (wf * 0.55))
+        let push = (4.5 + falloff * 14.0) * (0.65 + snow[b + 4] * 0.35)
+        snow[b + 2] = std.f32.clamp(snow[b + 2] + (dx / dist) * push - (dy / dist) * push * 0.45, -18.0, 18.0)
+        snow[b + 3] = std.f32.clamp(snow[b + 3] + (dy / dist) * push * 0.45 - falloff * 3.8, -6.0, 10.0)
+        // Slight jitter keep bounds valid
+        if snow[b] < 0.0 { snow[b] = snow[b] + wf }
+        if snow[b] >= wf { snow[b] = snow[b] - wf }
+        if snow[b + 1] >= hf { snow[b + 1] = 0.0 }
+    }
+
     1
 }
 
-@export("wl_project")
-pub fn wl_project(
-    mut pulses: [f32],
-    mut out: [f32],
+@export("wl_frame")
+pub fn wl_frame(
+    mut snow: [f32],
+    mut chars: [u8],
+    mut styles: [u8],
+    mut glow: [u8],
     cols: u32,
     rows: u32,
-    width: f32,
-    height: f32,
     dt: f32,
     time: f32,
     px: f32,
-    py: f32,
+    _py: f32,
     pactive: f32,
 ) -> u32 {
-    let cu = cols.to_u64()
-    let ru = rows.to_u64()
-    if cu < 2 || ru < 2 || pulses.len() < PULSE_LEN {
+    let wu = cols.to_u64()
+    let hu = rows.to_u64()
+    let total = wu * hu
+    if wu < 24 || hu < 16 || snow.len() < SNOW_LEN {
         return 0
     }
-    let count = cu * ru
-    if out.len() < count * 4 {
+    if chars.len() < total || styles.len() < total || glow.len() < total {
         return 0
     }
 
-    let wf = std.f32.max(width, 1.0)
-    let hf = std.f32.max(height, 1.0)
     let step = std.f32.clamp(dt, 0.0, 0.05)
+    let wf = cols.to_f32()
+    let cx = wu / 2
+    let seed_phase = snow[2]
 
-    // Advance active click ripple rings
-    for i in 0..PULSE_COUNT {
-        let b = i * 4
-        if pulses[b + 3] > 0.001 {
-            let age = pulses[b + 2] + step
-            if age > 3.4 {
-                pulses[b + 2] = 0.0
-                pulses[b + 3] = 0.0
+    // Wind follows pointer gently horizontally; otherwise calm winter breeze
+    let target_wind = if pactive > 0.5 {
+        ((px / wf) * 2.0 - 1.0) * 8.5
+    } else {
+        std.f32.sin(time * 0.42 + seed_phase) * 2.6 + std.f32.cos(time * 0.19) * 1.1
+    }
+    let wind = snow[0] + (target_wind - snow[0]) * std.f32.clamp(step * 2.8, 0.0, 1.0)
+    let shimmer = std.f32.max(0.0, snow[1] - step)
+    let burst = std.f32.max(0.0, snow[3] - step * 0.7)
+    snow[0] = wind
+    snow[1] = shimmer
+    snow[3] = burst
+
+    // Update 72 parallax snowflakes
+    let ground_top = hu - 3
+    for i in 0..FLAKE_COUNT {
+        let b = FLAKE_OFFSET + i * 5
+        let layer = snow[b + 4]
+        let speed_scale = 0.62 + layer * 0.48
+        let flutter = std.f32.sin(time * (1.2 + layer * 0.5) + i.to_f32() * 1.7) * (0.9 + layer * 0.6)
+        let target_vx = (wind + flutter) * speed_scale
+        let target_vy = (1.7 + layer * 1.45) * (1.0 + burst * 0.25)
+
+        let vx = snow[b + 2] + (target_vx - snow[b + 2]) * std.f32.clamp(step * 2.2, 0.0, 1.0)
+        let vy = snow[b + 3] + (target_vy - snow[b + 3]) * std.f32.clamp(step * 2.0, 0.0, 1.0)
+
+        let x = snow[b] + vx * step
+        let y = snow[b + 1] + vy * step
+
+        if x < 0.0 { x = x + wf }
+        if x >= wf { x = x - wf }
+        if y >= (ground_top + 1).to_f32() {
+            y = 0.0
+            let h_re = cell_hash(i, (time * 10.0).to_u64(), 91)
+            x = (h_re % 1000).to_f32() * 0.001 * wf
+        }
+        if y < 0.0 { y = 0.0 }
+
+        snow[b] = x
+        snow[b + 1] = y
+        snow[b + 2] = vx
+        snow[b + 3] = vy
+    }
+
+    // 1. Clear character grid
+    for idx in 0..total {
+        chars[idx] = 32
+        styles[idx] = 0
+        glow[idx] = 0
+    }
+
+    // 2. Subtle twinkling night sky stars in upper half
+    let star_cols: [u64; 12] = [6, 12, 19, 25, 31, 52, 58, 65, 71, 77, 15, 68]
+    let star_rows: [u64; 12] = [2, 5, 1, 4, 2, 1, 3, 2, 5, 3, 8, 7]
+    for s in 0..12 {
+        let sx = (star_cols[s] * wu) / 84
+        let sy = star_rows[s]
+        if sy < ground_top - 3 {
+            let tw = 0.45 + 0.55 * std.f32.sin(time * (1.7 + (s % 4).to_f32() * 0.45) + s.to_f32() * 2.1 + seed_phase)
+            let sch: u8 = if tw > 0.78 { 43 } else { G_DOT }
+            put_cell(mut chars, mut styles, mut glow, wu, hu, sx, sy, sch, 1, to_byte(70.0 + tw * 170.0))
+        }
+    }
+
+    // 3. Background snowflakes (layer 0 — behind the tree for depth)
+    for i in 0..FLAKE_COUNT {
+        let b = FLAKE_OFFSET + i * 5
+        if snow[b + 4] < 0.5 {
+            let fx = std.f32.floor(snow[b]).to_u64()
+            let fy = std.f32.floor(snow[b + 1]).to_u64()
+            if fy < ground_top + 1 {
+                put_cell(mut chars, mut styles, mut glow, wu, hu, fx, fy, 46, 11, 130)
+            }
+        }
+    }
+
+    // 4. Gently rolling ASCII snowdrifts across bottom rows (flat flush shelf under the tree & gifts)
+    for x in 0..wu {
+        let xf = x.to_f32() / wf
+        let dx_t = std.f32.abs(x.to_f32() - cx.to_f32())
+        let hump = std.f32.sin(xf * std.f32.TAU * 1.6 + 0.5) * 0.45 + std.f32.cos(xf * std.f32.TAU * 3.0) * 0.22
+        let surface_row = if dx_t <= 14.0 {
+            ground_top + 1
+        } else if hump > 0.12 {
+            ground_top
+        } else {
+            ground_top + 1
+        }
+        // Subtle warm ground reflection right under the Christmas tree
+        let warm_g = std.f32.max(0.0, 1.0 - dx_t / 16.0)
+        let top_ch: u8 = if (x % 5) == 0 { 126 } else { 95 }
+        put_cell(mut chars, mut styles, mut glow, wu, hu, x, surface_row, top_ch, 14, to_byte(150.0 + warm_g * 95.0))
+        for ry in (surface_row + 1)..hu {
+            let h = cell_hash(x, ry, 7)
+            let dch: u8 = if (h % 8) == 0 { G_DOT } else if (h % 4) == 0 { 46 } else { 32 }
+            if dch != 32 {
+                put_cell(mut chars, mut styles, mut glow, wu, hu, x, ry, dch, 14, to_byte(90.0 + warm_g * 80.0))
+            }
+        }
+    }
+
+    // 5. Lush 5-tier layered ASCII evergreen Christmas tree
+    let trunk_row = ground_top
+    let tree_top: u64 = 2
+    let star_row = tree_top
+    let shimmer_y = if shimmer > 0.01 {
+        let prog = 1.0 - shimmer / 2.6
+        star_row.to_f32() + prog * (trunk_row - star_row).to_f32() * 1.25
+    } else {
+        -100.0
+    }
+
+    // 5 overlapping bough tiers (row range: start, end, top_half_w, slope_per_row)
+    let tier_start: [u64; 5] = [3, 6, 9, 12, 15]
+    let tier_end:   [u64; 5] = [5, 8, 11, 14, 17]
+    let tier_base:  [u64; 5] = [1, 3, 5, 7, 9]
+
+    for t in 0..5 {
+        let rs = tier_start[t]
+        let re = tier_end[t]
+        let bw = tier_base[t]
+        for r in rs..=re {
+            let local_r = r - rs
+            let hw = bw + local_r * 2
+            let x_l = cx - hw
+            let x_r = cx + hw
+            let row_dist_sh = std.f32.abs(r.to_f32() - shimmer_y)
+            let cascade_boost = if shimmer > 0.01 && row_dist_sh < 2.2 {
+                (1.0 - row_dist_sh / 2.2) * 165.0
             } else {
-                pulses[b + 2] = age
+                0.0
+            }
+
+            // Left frosted branch edge `/`
+            put_cell(mut chars, mut styles, mut glow, wu, hu, x_l, r, 47, 4, to_byte(175.0 + cascade_boost * 0.5))
+            // Right frosted branch edge `\`
+            put_cell(mut chars, mut styles, mut glow, wu, hu, x_r, r, 92, 4, to_byte(175.0 + cascade_boost * 0.5))
+
+            if hw > 1 {
+                for x in (x_l + 1)..x_r {
+                    let h = cell_hash(x, r, 31)
+                    let is_edge_snow = (r == re) && ((h % 3) == 0)
+                    let is_ornament = !is_edge_snow && ((h % 7) == 0) && (x > x_l + 1) && (x < x_r - 1)
+
+                    if is_ornament {
+                        let phase = (h % 100).to_f32() * 0.0628 + seed_phase
+                        let speed = 2.0 + (h % 4).to_f32() * 0.75
+                        let pulse = 0.5 + 0.5 * std.f32.sin(time * speed + phase)
+                        let color_id = 7 + ((h >> 8) % 4).to_u8()
+                        let och: u8 = if pulse > 0.35 { G_BULB } else { 111 }
+                        let gl = to_byte(125.0 + pulse * 130.0 + cascade_boost)
+                        put_cell(mut chars, mut styles, mut glow, wu, hu, x, r, och, color_id, gl)
+                    } else if is_edge_snow {
+                        let gl = to_byte(185.0 + cascade_boost * 0.45)
+                        put_cell(mut chars, mut styles, mut glow, wu, hu, x, r, 126, 4, gl)
+                    } else if cascade_boost > 55.0 && ((h % 4) == 0) {
+                        put_cell(mut chars, mut styles, mut glow, wu, hu, x, r, 42, 7, to_byte(195.0 + cascade_boost * 0.35))
+                    } else {
+                        let needle: u8 = match h % 5 {
+                            0 => 94,  // ^
+                            1 => 42,  // *
+                            2 => 126, // ~
+                            3 => 34,  // "
+                            _ => 44,  // ,
+                        }
+                        let st_id: u8 = if (h % 3) == 0 { 3 } else { 2 }
+                        let base_gl: f32 = if st_id == 3 { 155.0 } else { 115.0 }
+                        put_cell(mut chars, mut styles, mut glow, wu, hu, x, r, needle, st_id, to_byte(base_gl + cascade_boost * 0.4))
+                    }
+                }
             }
         }
     }
 
-    let p0 = pulses[16]
-    let p1 = pulses[17]
-    let p2 = pulses[18]
-    let p3 = pulses[19]
+    // Glowing star topper + soft twinkle rays
+    let star_pulse = 0.6 + 0.4 * std.f32.sin(time * 3.4)
+    let star_gl = to_byte(205.0 + star_pulse * 50.0 + burst * 40.0)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx, star_row, G_STAR, 6, star_gl)
+    if star_pulse > 0.52 || shimmer > 0.2 {
+        let ray_gl = to_byte(110.0 + star_pulse * 95.0)
+        put_cell(mut chars, mut styles, mut glow, wu, hu, cx - 2, star_row, G_DOT, 6, ray_gl)
+        put_cell(mut chars, mut styles, mut glow, wu, hu, cx + 2, star_row, G_DOT, 6, ray_gl)
+        put_cell(mut chars, mut styles, mut glow, wu, hu, cx, star_row - 1, 39, 6, ray_gl)
+    }
 
-    let pointer_on = pactive > 0.5
-    let pnx = if pointer_on { std.f32.clamp((px / wf) * 2.0 - 1.0, -1.0, 1.0) } else { 0.0 }
-    let pny = if pointer_on { std.f32.clamp((py / hf) * 2.0 - 1.0, -1.0, 1.0) } else { 0.0 }
+    // Wood trunk at base
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx - 1, trunk_row, 124, 5, 160)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx, trunk_row, 35, 5, 145)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx + 1, trunk_row, 124, 5, 160)
+    if trunk_row > 17 {
+        put_cell(mut chars, mut styles, mut glow, wu, hu, cx - 1, trunk_row - 1, 124, 5, 150)
+        put_cell(mut chars, mut styles, mut glow, wu, hu, cx, trunk_row - 1, 35, 5, 135)
+        put_cell(mut chars, mut styles, mut glow, wu, hu, cx + 1, trunk_row - 1, 124, 5, 150)
+    }
 
-    // Subtle interactive 3D camera yaw/pitch parallax
-    let yaw = pnx * 0.062
-    let pitch = 0.22 + pny * 0.055
-    let cy = std.f32.cos(yaw)
-    let sy = std.f32.sin(yaw)
-    let cp = std.f32.cos(pitch)
-    let sp = std.f32.sin(pitch)
+    // Two cozy ASCII gift boxes nestled beside the trunk
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx - 7, trunk_row, 91, 16, 185)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx - 6, trunk_row, 43, 15, 215)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx - 5, trunk_row, 93, 16, 185)
 
-    let cam_dist: f32 = 2.65
-    let fov_x = wf * 0.57
-    let fov_y = hf * 2.95
-    let center_x = wf * 0.5
-    let horizon_y = hf * 0.19
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx + 4, trunk_row, 123, 15, 200)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx + 5, trunk_row, 61, 16, 210)
+    put_cell(mut chars, mut styles, mut glow, wu, hu, cx + 6, trunk_row, 125, 15, 200)
 
-    let inv_c = 1.0 / (cols - 1).to_f32()
-    let inv_r = 1.0 / (rows - 1).to_f32()
-
-    // Output ordered back-to-front: ry = 0 is farthest horizon, ry = rows - 1 is foreground
-    for ry in 0..ru {
-        let depth = ry.to_f32() * inv_r
-        let uz = depth * 2.0 - 1.0 // -1 (far) .. +1 (near)
-        let z_world = (1.0 - depth) * 2.15 - 0.55
-        let row_off = ry * cu
-
-        for rx in 0..cu {
-            let ux = rx.to_f32() * inv_c * 2.0 - 1.0 // -1 (left) .. +1 (right)
-            let x_world = ux * 1.85
-
-            // Smooth multi-directional rolling terrain waves (elevated slightly near center)
-            let w1 = std.f32.sin(ux * 3.8 + time * 1.05 + p0) * std.f32.cos(uz * 3.1 - time * 0.72 + p1)
-            let w2 = std.f32.sin((ux * 2.7 - uz * 3.4) * 1.4 + time * 0.88 + p2) * 0.52
-            let w3 = std.f32.cos(ux * 6.2 + uz * 4.8 - time * 1.24 + p3) * 0.22
-            let ridge_env = 0.45 + 0.55 * (1.0 - std.f32.min(1.0, ux * ux * 0.65))
-            let elev = (w1 * 0.52 + w2 * 0.42 + w3 * 0.30) * ridge_env
-
-            // Gentle pointer lift mound
-            if pointer_on {
-                let dpx = ux - pnx
-                let dpz = uz - pny
-                let dp2 = dpx * dpx + dpz * dpz
-                if dp2 < 0.85 {
-                    elev = elev + 0.52 / (1.0 + dp2 * 10.0)
+    // 6. Mid & foreground snowflakes (drawn in front of the tree for genuine depth)
+    for i in 0..FLAKE_COUNT {
+        let b = FLAKE_OFFSET + i * 5
+        let layer = snow[b + 4]
+        if layer >= 0.5 {
+            let fx = std.f32.floor(snow[b]).to_u64()
+            let fy = std.f32.floor(snow[b + 1]).to_u64()
+            if fy < ground_top + 1 {
+                if layer >= 1.5 {
+                    put_cell(mut chars, mut styles, mut glow, wu, hu, fx, fy, 42, 13, 240)
+                } else {
+                    let fch: u8 = if (i % 3) == 0 { 43 } else { G_DOT }
+                    put_cell(mut chars, mut styles, mut glow, wu, hu, fx, fy, fch, 12, 195)
                 }
             }
-
-            // Expanding damped concentric 3D wave rings from click pulses
-            for i in 0..PULSE_COUNT {
-                let b = i * 4
-                let amp = pulses[b + 3]
-                if amp > 0.001 {
-                    let age = pulses[b + 2]
-                    let dx = ux - pulses[b]
-                    let dz = uz - pulses[b + 1]
-                    let dist = std.f32.sqrt(dx * dx + dz * dz + 0.0001)
-                    let radius = age * 0.78
-                    let delta = dist - radius
-                    let env = 1.0 / (1.0 + delta * delta * 24.0)
-                    let fade = std.f32.max(0.0, 1.0 - age / 3.4)
-                    elev = elev + std.f32.sin(delta * 20.0) * env * fade * fade * amp * 0.62
-                }
-            }
-
-            let y_world = elev * 0.44 - 0.06
-
-            // Camera rotation (yaw around Y, then pitch around X)
-            let x1 = x_world * cy - z_world * sy
-            let z1 = x_world * sy + z_world * cy
-            let y2 = y_world * cp - z1 * sp
-            let z2 = y_world * sp + z1 * cp + cam_dist
-
-            let inv_z = 1.0 / std.f32.max(z2, 0.35)
-            let sx = center_x + x1 * inv_z * fov_x
-            let sy_p = horizon_y - y2 * inv_z * fov_y + depth * hf * 0.62
-
-            let out_i = (row_off + rx) * 4
-            out[out_i] = sx
-            out[out_i + 1] = sy_p
-            out[out_i + 2] = depth
-            out[out_i + 3] = std.f32.clamp(elev, -1.0, 1.0)
         }
     }
 
-    count.to_u32()
+    total.to_u32()
 }
 
-test "init clears pulses and seeds phase offsets" {
-    let pulses = Vec.filled<f32>(20, 1.0)
-    assert wl_init(mut pulses, 42) == 4
-    assert pulses[3] == 0.0
-    assert pulses[16] >= 0.0 && pulses[16] <= std.f32.TAU
+test "snow buffer length matches layout" {
+    assert wl_snow_len() == 364
 }
 
-test "project outputs finite back-to-front terrain vertices with wave relief" {
-    let pulses = Vec.filled<f32>(20, 0.0)
-    let cols: u32 = 24
-    let rows: u32 = 12
+test "init burst and frame produce valid tree ornament star and snow cells" {
+    let cols: u32 = 84
+    let rows: u32 = 22
     let n = (cols * rows).to_u64()
-    let out = Vec.filled<f32>(n * 4, 0.0)
+    let snow = Vec.filled<f32>(364, 0.0)
+    let chars = Vec.filled<u8>(n, 0)
+    let styles = Vec.filled<u8>(n, 0)
+    let glow = Vec.filled<u8>(n, 0)
 
-    assert wl_init(mut pulses, 7) == 4
-    assert wl_pulse(mut pulses, 0.0, 0.1, 0.9) == 1
-    assert wl_project(mut pulses, mut out, cols, rows, 680.0, 270.0, 0.016, 1.2, 340.0, 135.0, 1.0) == (cols * rows)
+    assert wl_init(mut snow, cols, rows, 42) == 72
+    assert wl_burst(mut snow, cols, rows, 42.0, 11.0) == 1
+    assert wl_frame(mut snow, mut chars, mut styles, mut glow, cols, rows, 0.016, 1.5, 42.0, 11.0, 1.0) == (cols * rows)
 
-    let min_y: f32 = 10000.0
-    let max_y: f32 = -10000.0
+    let pine: u32 = 0
+    let ornaments: u32 = 0
+    let star: u32 = 0
+    let flakes: u32 = 0
     for i in 0..n {
-        let b = i * 4
-        assert std.f32.is_finite(out[b])
-        assert std.f32.is_finite(out[b + 1])
-        assert out[b + 2] >= 0.0 && out[b + 2] <= 1.0
-        assert out[b + 3] >= -1.0 && out[b + 3] <= 1.0
-        if out[b + 1] < min_y { min_y = out[b + 1] }
-        if out[b + 1] > max_y { max_y = out[b + 1] }
+        let st = styles[i]
+        assert st <= 16
+        if st >= 2 && st <= 4 { pine += 1 }
+        if st >= 7 && st <= 10 { ornaments += 1 }
+        if st == 6 { star += 1 }
+        if st >= 11 && st <= 13 { flakes += 1 }
     }
-    // Back row depth (0) < front row depth (1)
-    assert out[2] < out[(rows - 1).to_u64() * cols.to_u64() * 4 + 2]
-    assert max_y - min_y > 40.0
+    assert pine > 120
+    assert ornaments > 10
+    assert star >= 1
+    assert flakes > 25
+    for k in 0..364 {
+        assert std.f32.is_finite(snow[k])
+    }
 }
